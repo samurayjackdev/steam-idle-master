@@ -51,6 +51,7 @@
       "output": "release/versions",
       "buildResources": "build"
     },
+    "afterPack": "scripts/after-pack.cjs",
     "icon": "build/icon.png",
     "files": [
       "dist/**",

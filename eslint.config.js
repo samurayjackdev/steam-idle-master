@@ -27,7 +27,7 @@ export default defineConfig([
     },
   },
   {
-    files: ['server.js', 'electron/**/*.{js,cjs}', 'scripts/**/*.{js,mjs}', 'vite.config.js'],
+    files: ['server.js', 'electron/**/*.{js,cjs}', 'scripts/**/*.{js,mjs,cjs}', 'vite.config.js'],
     extends: [js.configs.recommended],
     languageOptions: {
       ecmaVersion: 'latest',
