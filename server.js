@@ -1,6 +1,6 @@
-
 const express = require('express');
 const cors = require('cors');
+const axios = require('axios');
 const SteamUser = require('steam-user');
 const SteamTotp = require('steam-totp');
 const { LoginSession, EAuthTokenPlatformType } = require('steam-session');
@@ -14,1699 +14,1061 @@ app.use(express.json());
 
 // ─── Dosya yolları ───────────────────────────────────────────────────────────
 const DATA_DIR = process.env.STEAM_IDLER_DATA_DIR || __dirname;
-try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (e) { }
+try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch { /* ignore */ }
+
 const TOKENS_FILE = path.join(DATA_DIR, '.steam_tokens.json');
 const HISTORY_FILE = path.join(DATA_DIR, '.idle_history.json');
 const SETTINGS_FILE = path.join(DATA_DIR, '.settings.json');
+const CUSTOM_GAMES_FILE = path.join(DATA_DIR, '.custom_games.json');
+
+const MAX_SLOTS = 6;
+const MIN_SLOTS = 1;
+const MAX_SIMULTANEOUS_GAMES = 32;
+
+// ─── Kalıcı depolama yardımcıları ────────────────────────────────────────────
+function readJsonSafe(filePath, fallback) {
+  try {
+    if (fs.existsSync(filePath)) {
+      return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    }
+  } catch (e) {
+    console.error(`JSON okuma hatası (${path.basename(filePath)}):`, e.message);
+  }
+  return fallback;
+}
+
+function writeJsonSafe(filePath, data) {
+  try {
+    fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
+  } catch (e) {
+    console.error(`JSON yazma hatası (${path.basename(filePath)}):`, e.message);
+  }
+}
 
 function loadSettings() {
-    try {
-        if (fs.existsSync(SETTINGS_FILE)) {
-            const parsed = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
-            return {
-                rememberMe: Boolean(parsed?.rememberMe),
-            };
-        }
-    } catch (e) { }
-    return { rememberMe: false };
+  const parsed = readJsonSafe(SETTINGS_FILE, null);
+  return {
+    rememberMe: Boolean(parsed?.rememberMe),
+  };
 }
 
 function saveSettings(next) {
-    const safe = {
-        rememberMe: Boolean(next?.rememberMe),
-    };
-    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(safe, null, 2));
-    return safe;
+  const safe = {
+    rememberMe: Boolean(next?.rememberMe),
+  };
+  writeJsonSafe(SETTINGS_FILE, safe);
+  return safe;
 }
 
 function loadHistory() {
-    try {
-        if (fs.existsSync(HISTORY_FILE)) {
-            return JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
-        }
-    } catch (e) { }
-    return [];
+  const parsed = readJsonSafe(HISTORY_FILE, []);
+  return Array.isArray(parsed) ? parsed : [];
 }
 
 function saveHistory(entry) {
-    const history = loadHistory();
-    history.unshift(entry); // en yenisi başa
-    // max 200 kayıt tut
-    if (history.length > 200) history.length = 200;
-    fs.writeFileSync(HISTORY_FILE, JSON.stringify(history, null, 2));
+  const history = loadHistory();
+  history.unshift(entry);
+  if (history.length > 300) history.length = 300;
+  writeJsonSafe(HISTORY_FILE, history);
+}
+
+function loadAllTokensRaw() {
+  const parsed = readJsonSafe(TOKENS_FILE, {});
+  return parsed && typeof parsed === 'object' ? parsed : {};
 }
 
 function loadTokens() {
-    if (!loadSettings().rememberMe) return {};
-    try {
-        if (fs.existsSync(TOKENS_FILE)) {
-            return JSON.parse(fs.readFileSync(TOKENS_FILE, 'utf8'));
-        }
-    } catch (e) { }
-    return {};
+  if (!loadSettings().rememberMe) return {};
+  return loadAllTokensRaw();
 }
 
-function saveToken(username, refreshToken, displayName) {
-    if (!loadSettings().rememberMe) return;
-    const tokens = loadTokens();
-    tokens[username] = { refreshToken, displayName, savedAt: Date.now() };
-    fs.writeFileSync(TOKENS_FILE, JSON.stringify(tokens, null, 2));
+function saveToken(username, refreshToken, displayName, avatarUrl) {
+  if (!username || !refreshToken) return;
+  if (!loadSettings().rememberMe) return;
+  const key = username.toLowerCase();
+  const tokens = loadAllTokensRaw();
+  const prev = tokens[key] || {};
+  tokens[key] = {
+    username,
+    refreshToken,
+    displayName: displayName || prev.displayName || username,
+    avatarUrl: avatarUrl || prev.avatarUrl || '',
+    savedAt: Date.now(),
+  };
+  writeJsonSafe(TOKENS_FILE, tokens);
+}
+
+function updateTokenProfile(username, { displayName, avatarUrl }) {
+  if (!username || !loadSettings().rememberMe) return;
+  const key = username.toLowerCase();
+  const tokens = loadAllTokensRaw();
+  if (!tokens[key]) return;
+  if (displayName) tokens[key].displayName = displayName;
+  if (avatarUrl) tokens[key].avatarUrl = avatarUrl;
+  writeJsonSafe(TOKENS_FILE, tokens);
 }
 
 function deleteToken(username) {
-    const tokens = loadTokens();
-    delete tokens[username];
-    fs.writeFileSync(TOKENS_FILE, JSON.stringify(tokens, null, 2));
+  if (!username) return;
+  const key = username.toLowerCase();
+  const tokens = loadAllTokensRaw();
+  delete tokens[key];
+  delete tokens[username];
+  writeJsonSafe(TOKENS_FILE, tokens);
 }
 
-// ─── State ────────────────────────────────────────────────────────────────────
-let client = null;
-let currentState = {
+function loadCustomGamesMap() {
+  const parsed = readJsonSafe(CUSTOM_GAMES_FILE, {});
+  return parsed && typeof parsed === 'object' ? parsed : {};
+}
+
+function getCustomGamesForAccount(accountKey) {
+  if (!accountKey) return [];
+  const map = loadCustomGamesMap();
+  const list = map[accountKey.toLowerCase()];
+  return Array.isArray(list) ? list : [];
+}
+
+function saveCustomGameForAccount(accountKey, game) {
+  if (!accountKey || !game?.appid) return;
+  const map = loadCustomGamesMap();
+  const k = accountKey.toLowerCase();
+  const list = Array.isArray(map[k]) ? map[k] : [];
+  if (!list.some((g) => g.appid === game.appid)) {
+    list.push({ appid: game.appid, name: game.name || `App ${game.appid}`, playtime: 0, custom: true });
+    map[k] = list;
+    writeJsonSafe(CUSTOM_GAMES_FILE, map);
+  }
+}
+
+// ─── Steam Persona mapping ───────────────────────────────────────────────────
+const PERSONA_MAP = {
+  online: SteamUser.EPersonaState.Online,
+  away: SteamUser.EPersonaState.Away,
+  invisible: SteamUser.EPersonaState.Invisible,
+};
+
+function mapSteamError(err) {
+  const msg = err?.message || 'Bilinmeyen hata';
+  if (err?.eresult === 5) return 'Kullanıcı adı veya şifre hatalı.';
+  if (err?.eresult === 84) return 'Çok fazla giriş denemesi yapıldı. Lütfen bir süre bekleyin.';
+  if (err?.eresult === 65) return 'E-posta Steam Guard doğrulama kodu geçersiz.';
+  if (err?.eresult === 88) return 'Mobil Steam Guard doğrulama kodu geçersiz.';
+  if (err?.eresult === 34) return 'Bu Steam hesabı başka bir yerden giriş yaptığı için oturum sonlandı.';
+  if (err?.eresult === 11 || err?.eresult === 27 || msg.toLowerCase().includes('refreshtoken')) {
+    return 'Kayıtlı oturumun süresi dolmuş. Lütfen tekrar giriş yapın.';
+  }
+  return msg;
+}
+
+// ─── Multi-Account Slot Yönetimi ─────────────────────────────────────────────
+const slots = new Map();
+let slotCounter = 0;
+
+function createEmptySlotState(id, index) {
+  return {
+    id,
+    index,
     loggedIn: false,
     username: '',
     steamId: '',
     displayName: '',
     avatarUrl: '',
+    personaState: 'online',
     idlingGames: [],
     totalIdleTime: 0,
     startTime: null,
-    status: 'disconnected',
+    status: 'disconnected', // disconnected | qr | connecting | steamguard | connected | error
     errorMessage: '',
+    errorCode: '',
     games: [],
+    gamesLoading: false,
     steamGuardRequired: false,
     steamGuardType: null,
-    qrCodeImage: null,   // base64 PNG
-};
-
-let idleTimer = null;
-let steamGuardCallback = null;
-
-function resetClient() {
-    if (idleTimer) clearInterval(idleTimer);
-    idleTimer = null;
-    if (client) {
-        try { client.logOff(); } catch (e) { }
-        client.removeAllListeners();
-        client = null;
-    }
-    currentState = {
-        loggedIn: false,
-        username: '',
-        steamId: '',
-        displayName: '',
-        avatarUrl: '',
-        idlingGames: [],
-        totalIdleTime: 0,
-        startTime: null,
-        status: 'disconnected',
-        errorMessage: '',
-        games: [],
-        steamGuardRequired: false,
-        steamGuardType: null,
-    };
-    steamGuardCallback = null;
+    qrCodeImage: null,
+    qrScanned: false,
+    qrCreatedAt: null,
+    playingBlocked: false,
+  };
 }
 
-function setupClientEvents(c) {
-    c.on('loggedOn', () => {
-        currentState.status = 'connected';
-        currentState.loggedIn = true;
-        currentState.steamGuardRequired = false;
-        currentState.steamId = c.steamID.toString();
-        c.setPersona(SteamUser.EPersonaState.Online);
+function reindexSlots() {
+  let i = 1;
+  for (const s of slots.values()) {
+    s.index = i;
+    s.state.index = i;
+    i += 1;
+  }
+}
 
-        // Avatar + görünen adı getPersonas ile çek
-        try {
-            c.getPersonas([c.steamID], (err, personas) => {
-                if (!err && personas) {
-                    const sid64 = c.steamID.getSteamID64();
-                    const persona = personas[sid64];
-                    if (persona) {
-                        if (persona.player_name) currentState.displayName = persona.player_name;
-                        if (persona.avatar_hash) {
-                            const hash = Buffer.isBuffer(persona.avatar_hash)
-                                ? persona.avatar_hash.toString('hex')
-                                : String(persona.avatar_hash);
-                            if (!/^0+$/.test(hash)) {
-                                currentState.avatarUrl = `https://avatars.steamstatic.com/${hash}_full.jpg`;
-                                console.log('🖼️ Avatar:', currentState.avatarUrl);
-                            }
-                        }
-                    }
-                } else {
-                    console.log('getPersonas hatası:', err?.message);
-                }
-            });
-        } catch (e) {
-            console.error('getPersonas hatası:', e.message);
-        }
+function createSlot(customId = null) {
+  slotCounter += 1;
+  const id = customId || `slot-${slotCounter}`;
+  const nextIndex = slots.size + 1;
+  const slot = {
+    id,
+    index: nextIndex,
+    client: null,
+    qrSession: null,
+    steamGuardCallback: null,
+    idleTimer: null,
+    lastRefreshToken: null,
+    state: createEmptySlotState(id, nextIndex),
+  };
+  slots.set(id, slot);
+  reindexSlots();
+  return slot;
+}
 
-        // Sahip olunan oyunları çek
-        try {
-            c.getUserOwnedApps(c.steamID, { includePlayedFreeGames: true }, (err, res) => {
-                if (!err && res && res.apps) {
-                    currentState.games = res.apps.map(a => ({
-                        appid: a.appid,
-                        name: a.name || `App ${a.appid}`,
-                        playtime: a.playtime_forever || 0,  // dakika cinsinden
-                    }));
-                    console.log(`✅ ${currentState.games.length} oyun yüklendi.`);
-                } else {
-                    console.log('Oyun listesi alınamadı:', err?.message || 'boş yanıt');
-                }
-            });
-        } catch (e) {
-            console.error('getOwnedApps hatası:', e.message);
-        }
+// Varsayılan tek hesap slotu ile başla; kullanıcı istediği zaman + Hesap Ekle ile 2+ hesap açabilir
+createSlot('slot-1');
+
+function findOtherSlotUsingAccount(currentSlotId, username, steamId) {
+  const normUser = username ? String(username).toLowerCase() : '';
+  const normSid = steamId ? String(steamId) : '';
+  for (const [id, other] of slots.entries()) {
+    if (id === currentSlotId) continue;
+    if (!other.state.loggedIn && other.state.status !== 'connecting') continue;
+    if (normSid && other.state.steamId && other.state.steamId === normSid) return other;
+    if (normUser && other.state.username && other.state.username.toLowerCase() === normUser) return other;
+  }
+  return null;
+}
+
+function recordIdleHistoryIfEligible(slot) {
+  const st = slot.state;
+  if (st.idlingGames.length > 0 && st.totalIdleTime >= 10) {
+    const gameDetails = st.idlingGames.map((appid) => {
+      const g = st.games.find((item) => item.appid === appid);
+      return { appid, name: g ? g.name : `App ${appid}` };
     });
-
-    // Refresh token'ı kaydet
-    c.on('refreshToken', (token) => {
-        if (currentState.username) {
-            saveToken(currentState.username, token, currentState.displayName);
-            console.log(`✅ Refresh token kaydedildi: ${currentState.username}`);
-        }
+    saveHistory({
+      id: Date.now() + Math.floor(Math.random() * 1000),
+      date: new Date().toISOString(),
+      slotId: slot.id,
+      username: st.username,
+      displayName: st.displayName || st.username,
+      avatarUrl: st.avatarUrl || '',
+      games: gameDetails,
+      durationSeconds: st.totalIdleTime,
+      startTime: st.startTime,
     });
+    console.log(`📋 [${slot.id}] Geçmiş kaydedildi: ${gameDetails.map((g) => g.name).join(', ')} — ${st.totalIdleTime}s`);
+  }
+}
 
-    c.on('accountInfo', (name) => {
-        currentState.displayName = name;
-        // token'daki displayName'i güncelle
-        if (currentState.username) {
-            const tokens = loadTokens();
-            if (tokens[currentState.username]) {
-                tokens[currentState.username].displayName = name;
-                fs.writeFileSync(TOKENS_FILE, JSON.stringify(tokens, null, 2));
+function clearSlotTimersAndQR(slot) {
+  if (slot.idleTimer) {
+    clearInterval(slot.idleTimer);
+    slot.idleTimer = null;
+  }
+  if (slot.qrSession) {
+    try { slot.qrSession.removeAllListeners(); } catch { /* ignore */ }
+    try { slot.qrSession.cancelLoginAttempt(); } catch { /* ignore */ }
+    slot.qrSession = null;
+  }
+  slot.steamGuardCallback = null;
+}
+
+function resetSlot(slot, { preserveError = false, recordHistory = true } = {}) {
+  if (recordHistory) {
+    recordIdleHistoryIfEligible(slot);
+  }
+  clearSlotTimersAndQR(slot);
+
+  if (slot.client) {
+    try {
+      if (slot.state.loggedIn) slot.client.gamesPlayed([]);
+    } catch { /* ignore */ }
+    try { slot.client.removeAllListeners(); } catch { /* ignore */ }
+    try { slot.client.logOff(); } catch { /* ignore */ }
+    slot.client = null;
+  }
+
+  const prevErrorMsg = preserveError ? slot.state.errorMessage : '';
+  const prevErrorCode = preserveError ? slot.state.errorCode : '';
+  const prevStatus = preserveError ? 'error' : 'disconnected';
+  const prevPersona = slot.state.personaState || 'online';
+
+  slot.lastRefreshToken = null;
+  slot.state = {
+    ...createEmptySlotState(slot.id, slot.index),
+    personaState: prevPersona,
+    status: prevStatus,
+    errorMessage: prevErrorMsg,
+    errorCode: prevErrorCode,
+  };
+}
+
+function createSteamClientForSlot(slot) {
+  const slotDataDir = path.join(DATA_DIR, 'steam-data', slot.id);
+  try { fs.mkdirSync(slotDataDir, { recursive: true }); } catch { /* ignore */ }
+
+  const client = new SteamUser({
+    enablePicsCache: false,
+    dataDirectory: slotDataDir,
+    autoRelogin: true,
+    renewRefreshTokens: true,
+  });
+
+  setupClientEvents(slot, client);
+  slot.client = client;
+  return client;
+}
+
+function mergeOwnedAndCustomGames(ownedApps, accountKey, existingGames = []) {
+  const byId = new Map();
+
+  for (const a of ownedApps || []) {
+    byId.set(a.appid, {
+      appid: a.appid,
+      name: a.name || `App ${a.appid}`,
+      playtime: a.playtime_forever || 0,
+      custom: false,
+    });
+  }
+
+  const persistedCustom = getCustomGamesForAccount(accountKey);
+  for (const cg of persistedCustom) {
+    if (!byId.has(cg.appid)) {
+      byId.set(cg.appid, {
+        appid: cg.appid,
+        name: cg.name || `App ${cg.appid}`,
+        playtime: cg.playtime || 0,
+        custom: true,
+      });
+    }
+  }
+
+  for (const eg of existingGames) {
+    if (!byId.has(eg.appid)) {
+      byId.set(eg.appid, eg);
+    }
+  }
+
+  return Array.from(byId.values()).sort((a, b) => (b.playtime || 0) - (a.playtime || 0));
+}
+
+function fetchSlotGames(slot, client) {
+  if (!client || !client.steamID) return;
+  slot.state.gamesLoading = true;
+  try {
+    client.getUserOwnedApps(client.steamID, { includePlayedFreeGames: true }, (err, res) => {
+      if (slot.client !== client) return;
+      slot.state.gamesLoading = false;
+      const accountKey = slot.state.username || slot.state.steamId;
+      if (!err && res && Array.isArray(res.apps)) {
+        slot.state.games = mergeOwnedAndCustomGames(res.apps, accountKey, slot.state.games);
+        console.log(`✅ [${slot.id}] ${slot.state.games.length} oyun yüklendi (${slot.state.username}).`);
+      } else {
+        slot.state.games = mergeOwnedAndCustomGames([], accountKey, slot.state.games);
+        console.log(`⚠️ [${slot.id}] Oyun listesi alınamadı:`, err?.message || 'boş yanıt');
+      }
+    });
+  } catch (e) {
+    slot.state.gamesLoading = false;
+    console.error(`[${slot.id}] getUserOwnedApps hatası:`, e.message);
+  }
+}
+
+function setupClientEvents(slot, client) {
+  client.on('loggedOn', () => {
+    if (slot.client !== client) return;
+
+    const sidStr = client.steamID ? client.steamID.toString() : '';
+    const sid64 = client.steamID ? client.steamID.getSteamID64() : sidStr;
+
+    const duplicate = findOtherSlotUsingAccount(slot.id, slot.state.username, sid64);
+    if (duplicate) {
+      slot.state.errorCode = 'duplicate_account';
+      slot.state.errorMessage = `Bu Steam hesabı zaten Hesap ${duplicate.index} slotunda açık.`;
+      resetSlot(slot, { preserveError: true, recordHistory: false });
+      return;
+    }
+
+    slot.state.status = 'connected';
+    slot.state.loggedIn = true;
+    slot.state.steamGuardRequired = false;
+    slot.state.qrCodeImage = null;
+    slot.state.qrScanned = false;
+    slot.state.errorMessage = '';
+    slot.state.errorCode = '';
+    slot.state.steamId = sid64 || sidStr;
+
+    const desiredPersona = PERSONA_MAP[slot.state.personaState] || SteamUser.EPersonaState.Online;
+    client.setPersona(desiredPersona);
+
+    // Eğer yeniden bağlanma olduysa ve aktif idle oyunları varsa tekrar bildir
+    if (slot.state.idlingGames.length > 0) {
+      try {
+        client.gamesPlayed(slot.state.idlingGames);
+      } catch { /* ignore */ }
+    }
+
+    // Avatar ve görünen adı çek
+    try {
+      client.getPersonas([client.steamID], (err, personas) => {
+        if (slot.client !== client) return;
+        if (!err && personas) {
+          const persona = personas[sid64];
+          if (persona) {
+            if (persona.player_name) slot.state.displayName = persona.player_name;
+            if (persona.avatar_hash) {
+              const hash = Buffer.isBuffer(persona.avatar_hash)
+                ? persona.avatar_hash.toString('hex')
+                : String(persona.avatar_hash);
+              if (hash && !/^0+$/.test(hash)) {
+                slot.state.avatarUrl = `https://avatars.steamstatic.com/${hash}_full.jpg`;
+              }
             }
+            updateTokenProfile(slot.state.username, {
+              displayName: slot.state.displayName,
+              avatarUrl: slot.state.avatarUrl,
+            });
+          }
         }
-    });
+      });
+    } catch (e) {
+      console.error(`[${slot.id}] getPersonas hatası:`, e.message);
+    }
 
-    c.on('steamID', (steamId) => {
-        // loggedOn'da zaten set ediliyor, yedek olarak burada da güncelle
-        currentState.steamId = steamId.toString();
-    });
+    fetchSlotGames(slot, client);
+  });
 
-    c.on('error', (err) => {
-        console.error('Steam error:', err.eresult, err.message);
-        let msg = err.message || 'Bilinmeyen hata';
-        if (err.eresult === 5) msg = 'Kullanıcı adı veya şifre hatalı!';
-        else if (err.eresult === 84) msg = 'Çok fazla giriş denemesi. Lütfen birkaç saat bekleyin.';
-        else if (err.eresult === 65) msg = 'Steam Guard doğrulaması başarısız.';
-        else if (err.eresult === 11 || msg.includes('refreshToken')) {
-            // Token geçersiz olmuş, sil
-            if (currentState.username) deleteToken(currentState.username);
-            msg = 'Kayıtlı oturum süresi dolmuş. Lütfen tekrar giriş yapın.';
-        }
-        currentState.status = 'error';
-        currentState.errorMessage = msg;
-        currentState.loggedIn = false;
-        if (idleTimer) clearInterval(idleTimer);
-    });
+  client.on('refreshToken', (token) => {
+    if (slot.client !== client) return;
+    slot.lastRefreshToken = token;
+    if (slot.state.username) {
+      saveToken(slot.state.username, token, slot.state.displayName, slot.state.avatarUrl);
+      console.log(`💾 [${slot.id}] Refresh token güncellendi: ${slot.state.username}`);
+    }
+  });
 
-    c.on('disconnected', (eresult, msg) => {
-        console.log('Disconnected:', eresult, msg);
-        if (currentState.status === 'connected') {
-            currentState.status = 'disconnected';
-            currentState.loggedIn = false;
-            if (idleTimer) clearInterval(idleTimer);
-        }
-    });
+  client.on('accountInfo', (name) => {
+    if (slot.client !== client) return;
+    if (name) {
+      slot.state.displayName = name;
+      updateTokenProfile(slot.state.username, { displayName: name });
+    }
+  });
 
-    c.on('steamGuard', (domain, callback, lastCodeWrong) => {
-        console.log('Steam Guard required, domain:', domain);
-        currentState.steamGuardRequired = true;
-        currentState.steamGuardType = domain ? 'email' : 'mobile';
-        currentState.status = 'steamguard';
-        steamGuardCallback = callback;
-    });
+  client.on('playingState', (blocked) => {
+    if (slot.client !== client) return;
+    slot.state.playingBlocked = Boolean(blocked);
+  });
+
+  client.on('error', (err) => {
+    if (slot.client !== client) return;
+    console.error(`❌ [${slot.id}] Steam error:`, err.eresult, err.message);
+
+    recordIdleHistoryIfEligible(slot);
+    if (slot.idleTimer) {
+      clearInterval(slot.idleTimer);
+      slot.idleTimer = null;
+    }
+
+    const msg = mapSteamError(err);
+    if (err.eresult === 11 || err.eresult === 27 || (err.message || '').toLowerCase().includes('refreshtoken')) {
+      if (slot.state.username) deleteToken(slot.state.username);
+    }
+
+    slot.state.status = 'error';
+    slot.state.errorMessage = msg;
+    slot.state.loggedIn = false;
+    slot.state.idlingGames = [];
+    slot.state.startTime = null;
+    slot.state.totalIdleTime = 0;
+  });
+
+  client.on('disconnected', (eresult, msg) => {
+    if (slot.client !== client) return;
+    console.log(`🔌 [${slot.id}] Disconnected:`, eresult, msg);
+    if (slot.state.status === 'connected') {
+      recordIdleHistoryIfEligible(slot);
+      if (slot.idleTimer) {
+        clearInterval(slot.idleTimer);
+        slot.idleTimer = null;
+      }
+      slot.state.status = 'disconnected';
+      slot.state.loggedIn = false;
+      slot.state.idlingGames = [];
+      slot.state.startTime = null;
+      slot.state.totalIdleTime = 0;
+    }
+  });
+
+  client.on('steamGuard', (domain, callback) => {
+    if (slot.client !== client) return;
+    console.log(`🔒 [${slot.id}] Steam Guard istendi, domain:`, domain);
+    slot.state.steamGuardRequired = true;
+    slot.state.steamGuardType = domain ? 'email' : 'mobile';
+    slot.state.status = 'steamguard';
+    slot.steamGuardCallback = callback;
+  });
+}
+
+function getSlotOr404(req, res) {
+  const slot = slots.get(req.params.slotId);
+  if (!slot) {
+    res.status(404).json({ error: 'Hesap slotu bulunamadı.' });
+    return null;
+  }
+  return slot;
+}
+
+function buildPublicState() {
+  const slotStates = Array.from(slots.values()).map((s) => s.state);
+  const connectedCount = slotStates.filter((s) => s.loggedIn).length;
+  const idlingSlots = slotStates.filter((s) => s.idlingGames.length > 0);
+  const totalIdlingGames = idlingSlots.reduce((sum, s) => sum + s.idlingGames.length, 0);
+
+  return {
+    slots: slotStates,
+    summary: {
+      totalSlots: slotStates.length,
+      connectedCount,
+      idlingCount: idlingSlots.length,
+      totalIdlingGames,
+    },
+    settings: loadSettings(),
+  };
 }
 
 // ─── API Routes ───────────────────────────────────────────────────────────────
 
-// Settings (kalıcı)
-app.get('/api/settings', (req, res) => {
-    res.json(loadSettings());
+// Genel çoklu hesap durumu
+app.get('/api/state', (_req, res) => {
+  res.json(buildPublicState());
+});
+
+// Ayarlar
+app.get('/api/settings', (_req, res) => {
+  res.json(loadSettings());
 });
 
 app.put('/api/settings', (req, res) => {
-    const { rememberMe } = req.body || {};
-    const saved = saveSettings({ rememberMe });
-    res.json(saved);
+  const { rememberMe } = req.body || {};
+  const saved = saveSettings({ rememberMe });
+  // Eğer "Beni Hatırla" yeni açıldıysa, şu an açık olan oturumların tokenlarını hemen kaydet
+  if (saved.rememberMe) {
+    for (const slot of slots.values()) {
+      if (slot.state.loggedIn && slot.state.username && slot.lastRefreshToken) {
+        saveToken(slot.state.username, slot.lastRefreshToken, slot.state.displayName, slot.state.avatarUrl);
+      }
+    }
+  }
+  res.json(saved);
 });
 
-// Mevcut state
-app.get('/api/state', (req, res) => {
-    res.json(currentState);
+// Slot ekleme / silme
+app.post('/api/slots', (_req, res) => {
+  if (slots.size >= MAX_SLOTS) {
+    return res.status(400).json({ error: `En fazla ${MAX_SLOTS} hesap slotu açabilirsiniz.` });
+  }
+  const created = createSlot();
+  res.json({ success: true, slot: created.state });
 });
 
-// Kayıtlı hesapları listele
-app.get('/api/saved-accounts', (req, res) => {
-    if (!loadSettings().rememberMe) return res.json([]);
-    const tokens = loadTokens();
-    const accounts = Object.entries(tokens).map(([username, data]) => ({
-        username,
-        displayName: data.displayName || username,
-        savedAt: data.savedAt,
-    }));
-    res.json(accounts);
+app.delete('/api/slots/:slotId', (req, res) => {
+  if (slots.size <= MIN_SLOTS) {
+    return res.status(400).json({ error: `En az ${MIN_SLOTS} hesap slotu kalmalıdır.` });
+  }
+  const slot = getSlotOr404(req, res);
+  if (!slot) return;
+  resetSlot(slot);
+  slots.delete(slot.id);
+  reindexSlots();
+  res.json({ success: true });
 });
 
-// Kayıtlı hesabı sil
+// Kayıtlı hesaplar
+app.get('/api/saved-accounts', (_req, res) => {
+  if (!loadSettings().rememberMe) return res.json([]);
+  const tokens = loadTokens();
+  const activeUsers = new Set(
+    Array.from(slots.values())
+      .filter((s) => s.state.loggedIn || s.state.status === 'connecting')
+      .map((s) => (s.state.username || '').toLowerCase())
+      .filter(Boolean)
+  );
+
+  const accounts = Object.entries(tokens).map(([key, data]) => {
+    const uname = data.username || key;
+    return {
+      username: uname,
+      displayName: data.displayName || uname,
+      avatarUrl: data.avatarUrl || '',
+      savedAt: data.savedAt || Date.now(),
+      inUse: activeUsers.has(uname.toLowerCase()),
+    };
+  }).sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+
+  res.json(accounts);
+});
+
 app.delete('/api/saved-accounts/:username', (req, res) => {
-    deleteToken(req.params.username);
+  deleteToken(req.params.username);
+  res.json({ success: true });
+});
+
+// ─── Slot Bazlı Giriş İşlemleri ──────────────────────────────────────────────
+
+// QR Kod ile giriş (Her slot bağımsız QR üretir!)
+app.post('/api/slots/:slotId/login/qr', async (req, res) => {
+  const slot = getSlotOr404(req, res);
+  if (!slot) return;
+
+  resetSlot(slot);
+  const client = createSteamClientForSlot(slot);
+
+  slot.state.status = 'qr';
+  slot.state.qrCodeImage = null;
+  slot.state.qrScanned = false;
+  slot.state.errorMessage = '';
+  slot.state.errorCode = '';
+
+  try {
+    const qrSession = new LoginSession(EAuthTokenPlatformType.SteamClient);
+    qrSession.loginTimeout = 120 * 1000;
+    slot.qrSession = qrSession;
+
+    qrSession.on('remoteInteraction', () => {
+      if (slot.qrSession !== qrSession) return;
+      console.log(`📱 [${slot.id}] QR tarandı, mobil onay bekleniyor...`);
+      slot.state.qrScanned = true;
+    });
+
+    qrSession.on('authenticated', () => {
+      if (slot.qrSession !== qrSession || slot.client !== client) return;
+      const accName = qrSession.accountName || '';
+      const sid64 = qrSession.steamID ? qrSession.steamID.getSteamID64() : '';
+      const token = qrSession.refreshToken;
+
+      console.log(`✅ [${slot.id}] QR onaylandı: ${accName}`);
+
+      const duplicate = findOtherSlotUsingAccount(slot.id, accName, sid64);
+      if (duplicate) {
+        slot.state.errorCode = 'duplicate_account';
+        slot.state.errorMessage = `Bu Steam hesabı zaten Hesap ${duplicate.index} slotunda açık.`;
+        resetSlot(slot, { preserveError: true, recordHistory: false });
+        return;
+      }
+
+      slot.qrSession = null;
+      slot.lastRefreshToken = token;
+      slot.state.username = accName;
+      slot.state.steamId = sid64;
+      slot.state.status = 'connecting';
+      slot.state.qrCodeImage = null;
+      slot.state.qrScanned = false;
+
+      saveToken(accName, token, accName, '');
+      client.logOn({ refreshToken: token });
+    });
+
+    qrSession.on('timeout', () => {
+      if (slot.qrSession !== qrSession) return;
+      console.log(`⏳ [${slot.id}] QR süresi doldu.`);
+      slot.qrSession = null;
+      if (slot.state.status === 'qr') {
+        slot.state.status = 'error';
+        slot.state.qrCodeImage = null;
+        slot.state.qrScanned = false;
+        slot.state.errorMessage = 'QR kodunun süresi doldu. Yeni QR oluşturup tekrar deneyin.';
+      }
+    });
+
+    qrSession.on('error', (err) => {
+      if (slot.qrSession !== qrSession) return;
+      console.error(`❌ [${slot.id}] QR hatası:`, err.message);
+      slot.qrSession = null;
+      slot.state.status = 'error';
+      slot.state.qrCodeImage = null;
+      slot.state.qrScanned = false;
+      slot.state.errorMessage = err.message || 'QR oluşturma hatası.';
+    });
+
+    const result = await qrSession.startWithQR();
+    if (slot.qrSession !== qrSession) {
+      return res.json({ success: false, message: 'İptal edildi.' });
+    }
+
+    slot.state.qrCodeImage = await QRCode.toDataURL(result.qrChallengeUrl, {
+      width: 260,
+      margin: 2,
+      color: { dark: '#0b1120', light: '#ffffff' },
+    });
+    slot.state.qrCreatedAt = Date.now();
+
+    console.log(`✅ [${slot.id}] Yeni QR kod hazır.`);
+    res.json({ success: true, qrCodeImage: slot.state.qrCodeImage });
+  } catch (e) {
+    console.error(`[${slot.id}] QR başlatma hatası:`, e.message);
+    slot.state.status = 'error';
+    slot.state.errorMessage = e.message || 'QR kodu oluşturulamadı.';
+    res.status(500).json({ error: slot.state.errorMessage });
+  }
+});
+
+// Kayıtlı token ile giriş
+app.post('/api/slots/:slotId/login/token', (req, res) => {
+  const slot = getSlotOr404(req, res);
+  if (!slot) return;
+
+  if (!loadSettings().rememberMe) {
+    return res.status(403).json({ error: 'Beni hatırla kapalıyken kayıtlı oturum kullanılamaz.' });
+  }
+  const { username } = req.body || {};
+  if (!username) return res.status(400).json({ error: 'Kullanıcı adı gerekli.' });
+
+  const duplicate = findOtherSlotUsingAccount(slot.id, username, '');
+  if (duplicate) {
+    return res.status(409).json({
+      error: `Bu Steam hesabı zaten Hesap ${duplicate.index} slotunda açık.`,
+    });
+  }
+
+  const tokens = loadTokens();
+  const saved = tokens[username.toLowerCase()] || tokens[username];
+  if (!saved || !saved.refreshToken) {
+    return res.status(404).json({ error: 'Bu hesap için kayıtlı oturum bulunamadı.' });
+  }
+
+  resetSlot(slot);
+  const client = createSteamClientForSlot(slot);
+  slot.lastRefreshToken = saved.refreshToken;
+  slot.state.status = 'connecting';
+  slot.state.username = saved.username || username;
+  slot.state.displayName = saved.displayName || username;
+  slot.state.avatarUrl = saved.avatarUrl || '';
+
+  try {
+    client.logOn({ refreshToken: saved.refreshToken });
     res.json({ success: true });
+  } catch (e) {
+    slot.state.status = 'error';
+    slot.state.errorMessage = e.message;
+    res.status(500).json({ error: e.message });
+  }
 });
 
-// QR Kod ile giriş
-let qrSession = null;
-app.post('/api/login/qr', async (req, res) => {
-    if (client) resetClient();
-    client = new SteamUser({ enablePicsCache: false });
-    setupClientEvents(client);
+// Kullanıcı adı + Şifre ile giriş
+app.post('/api/slots/:slotId/login', (req, res) => {
+  const slot = getSlotOr404(req, res);
+  if (!slot) return;
 
-    currentState.status = 'qr';
-    currentState.qrCodeImage = null;
+  const { username, password, sharedSecret } = req.body || {};
+  if (!username || !password) {
+    return res.status(400).json({ error: 'Kullanıcı adı ve şifre gerekli.' });
+  }
 
+  const duplicate = findOtherSlotUsingAccount(slot.id, username, '');
+  if (duplicate) {
+    return res.status(409).json({
+      error: `Bu Steam hesabı zaten Hesap ${duplicate.index} slotunda açık.`,
+    });
+  }
+
+  resetSlot(slot);
+  const client = createSteamClientForSlot(slot);
+  slot.state.status = 'connecting';
+  slot.state.username = username.trim();
+
+  const loginDetails = { accountName: username.trim(), password };
+  if (sharedSecret && sharedSecret.trim()) {
     try {
-        if (qrSession) {
-            try { qrSession.cancelLoginAttempt(); } catch (e) { }
-        }
-
-        qrSession = new LoginSession(EAuthTokenPlatformType.SteamClient);
-
-        qrSession.on('authenticated', async () => {
-            console.log(`✅ QR okundu. Giriş yapılıyor: ${qrSession.accountName}`);
-            currentState.username = qrSession.accountName;
-            currentState.status = 'connecting';
-            // Alınan refresh token ile steam-user'a gerçek login yapılıyor
-            client.logOn({ refreshToken: qrSession.refreshToken });
-        });
-
-        qrSession.on('timeout', () => {
-            console.log('⏳ QR kodu zaman aşımına uğradı');
-            if (currentState.status === 'qr') {
-                currentState.status = 'error';
-                currentState.errorMessage = 'QR kod süresi doldu. Lütfen yeniden deneyin.';
-            }
-        });
-
-        qrSession.on('error', (err) => {
-            console.log('❌ QR hata:', err.message);
-            currentState.status = 'error';
-            currentState.errorMessage = err.message;
-        });
-
-        const result = await qrSession.startWithQR();
-
-        currentState.qrCodeImage = await QRCode.toDataURL(result.qrChallengeUrl, {
-            width: 240,
-            margin: 2,
-            color: { dark: '#000000', light: '#ffffff' },
-        });
-
-        console.log('✅ Yeni QR kod oluşturuldu.');
-        res.json({ success: true, message: 'QR kod hazır' });
+      loginDetails.twoFactorCode = SteamTotp.generateAuthCode(sharedSecret.trim());
     } catch (e) {
-        console.error('QR Başlatma Hatası:', e.message);
-        currentState.status = 'error';
-        currentState.errorMessage = e.message;
-        res.status(500).json({ error: e.message });
+      console.error(`[${slot.id}] TOTP error:`, e.message);
     }
-});
+  }
 
-// Token ile giriş (şifre olmadan)
-app.post('/api/login/token', (req, res) => {
-    if (!loadSettings().rememberMe) {
-        return res.status(403).json({ error: 'Beni hatırla kapalıyken kayıtlı oturum kullanılamaz.' });
-    }
-    const { username } = req.body;
-    if (!username) return res.status(400).json({ error: 'Kullanıcı adı gerekli.' });
-
-    const tokens = loadTokens();
-    const saved = tokens[username];
-    if (!saved || !saved.refreshToken) {
-        return res.status(404).json({ error: 'Bu hesap için kayıtlı oturum bulunamadı.' });
-    }
-
-    if (client) resetClient();
-    client = new SteamUser({ enablePicsCache: false });
-    setupClientEvents(client);
-    currentState.status = 'connecting';
-    currentState.username = username;
-    currentState.displayName = saved.displayName || username;
-
-    try {
-        client.logOn({ refreshToken: saved.refreshToken });
-        res.json({ success: true, message: 'Token ile giriş deneniyor...' });
-    } catch (e) {
-        currentState.status = 'error';
-        currentState.errorMessage = e.message;
-        res.status(500).json({ error: e.message });
-    }
-});
-
-// Normal giriş (kullanıcı adı + şifre)
-app.post('/api/login', (req, res) => {
-    const { username, password, sharedSecret } = req.body;
-    if (!username || !password) {
-        return res.status(400).json({ error: 'Kullanıcı adı ve şifre gerekli.' });
-    }
-
-    if (client) resetClient();
-    client = new SteamUser({ enablePicsCache: false });
-    setupClientEvents(client);
-    currentState.status = 'connecting';
-    currentState.username = username;
-
-    const loginDetails = { accountName: username, password };
-
-    if (sharedSecret && sharedSecret.trim()) {
-        try {
-            loginDetails.twoFactorCode = SteamTotp.generateAuthCode(sharedSecret.trim());
-        } catch (e) {
-            console.error('TOTP error:', e);
-        }
-    }
-
-    try {
-        client.logOn(loginDetails);
-        res.json({ success: true, message: 'Giriş isteği gönderildi.' });
-    } catch (e) {
-        currentState.status = 'error';
-        currentState.errorMessage = e.message;
-        res.status(500).json({ error: e.message });
-    }
+  try {
+    client.logOn(loginDetails);
+    res.json({ success: true });
+  } catch (e) {
+    slot.state.status = 'error';
+    slot.state.errorMessage = e.message;
+    res.status(500).json({ error: e.message });
+  }
 });
 
 // Steam Guard kodu gönder
-app.post('/api/steamguard', (req, res) => {
-    const { code } = req.body;
-    if (!code) return res.status(400).json({ error: 'Kod gerekli.' });
-    if (!steamGuardCallback) return res.status(400).json({ error: 'Steam Guard beklemiyor.' });
-    steamGuardCallback(code);
-    steamGuardCallback = null;
-    currentState.steamGuardRequired = false;
-    currentState.status = 'connecting';
-    res.json({ success: true });
+app.post('/api/slots/:slotId/steamguard', (req, res) => {
+  const slot = getSlotOr404(req, res);
+  if (!slot) return;
+
+  const { code } = req.body || {};
+  if (!code) return res.status(400).json({ error: 'Doğrulama kodu gerekli.' });
+  if (!slot.steamGuardCallback) {
+    return res.status(400).json({ error: 'Bu slotta bekleyen Steam Guard doğrulaması yok.' });
+  }
+
+  const cb = slot.steamGuardCallback;
+  slot.steamGuardCallback = null;
+  slot.state.steamGuardRequired = false;
+  slot.state.status = 'connecting';
+  cb(code.trim());
+  res.json({ success: true });
 });
 
-// Saat kasımını başlat
-app.post('/api/idle/start', (req, res) => {
-    const { appids } = req.body;
-    if (!client || !currentState.loggedIn) {
-        return res.status(400).json({ error: 'Steam\'e giriş yapılmamış.' });
-    }
-    if (!appids || !appids.length) {
-        return res.status(400).json({ error: 'En az bir oyun seçin.' });
-    }
-
-    const games = appids.map(id => parseInt(id));
-    client.gamesPlayed(games);
-    currentState.idlingGames = games;
-    currentState.startTime = Date.now();
-
-    if (idleTimer) clearInterval(idleTimer);
-    idleTimer = setInterval(() => {
-        if (currentState.startTime) {
-            currentState.totalIdleTime = Math.floor((Date.now() - currentState.startTime) / 1000);
-        }
-    }, 1000);
-
-    res.json({ success: true, idling: games });
+// Bekleyen girişi iptal et / Çıkış yap
+app.post('/api/slots/:slotId/cancel', (req, res) => {
+  const slot = getSlotOr404(req, res);
+  if (!slot) return;
+  resetSlot(slot);
+  res.json({ success: true });
 });
 
-// Saat kasımını durdur
-app.post('/api/idle/stop', (req, res) => {
-    if (!client || !currentState.loggedIn) {
-        return res.status(400).json({ error: 'Steam\'e giriş yapılmamış.' });
-    }
-
-    // Oturumu geçmişe kaydet (en az 10 saniye süreli)
-    if (currentState.idlingGames.length > 0 && currentState.totalIdleTime >= 10) {
-        const gameDetails = currentState.idlingGames.map(id => {
-            const g = currentState.games.find(g => g.appid === id);
-            return { appid: id, name: g ? g.name : `App ${id}` };
-        });
-        saveHistory({
-            id: Date.now(),
-            date: new Date().toISOString(),
-            username: currentState.username,
-            displayName: currentState.displayName,
-            games: gameDetails,
-            durationSeconds: currentState.totalIdleTime,
-            startTime: currentState.startTime,
-        });
-        console.log(`📋 Geçmiş kaydedildi: ${gameDetails.map(g => g.name).join(', ')} — ${currentState.totalIdleTime}s`);
-    }
-
-    client.gamesPlayed([]);
-    currentState.idlingGames = [];
-    currentState.startTime = null;
-    currentState.totalIdleTime = 0;
-    if (idleTimer) clearInterval(idleTimer);
-    idleTimer = null;
-    res.json({ success: true });
+app.post('/api/slots/:slotId/logout', (req, res) => {
+  const slot = getSlotOr404(req, res);
+  if (!slot) return;
+  resetSlot(slot);
+  res.json({ success: true });
 });
 
-// Çıkış yap
-app.post('/api/logout', (req, res) => {
-    resetClient();
-    res.json({ success: true });
-});
+// Persona (Çevrimiçi / Uzakta / Görünmez)
+app.post('/api/slots/:slotId/persona', (req, res) => {
+  const slot = getSlotOr404(req, res);
+  if (!slot) return;
 
-// Manuel oyun ekle
-app.post('/api/games/add', (req, res) => {
-    const { appid, name } = req.body;
-    if (!appid) return res.status(400).json({ error: 'AppID gerekli.' });
-    const id = parseInt(appid);
-    const exists = currentState.games.find(g => g.appid === id);
-    if (!exists) {
-        currentState.games.push({ appid: id, name: name || `App ${id}`, playtime: 0 });
-    }
-    res.json({ success: true });
-});
-
-// Oyun listesini Steam'den yenile (playtime dahil)
-app.post('/api/games/refresh', (req, res) => {
-    if (!client || !currentState.loggedIn) {
-        return res.status(400).json({ error: 'Steam\'e giriş yapılmamış.' });
-    }
+  const { personaState } = req.body || {};
+  if (!PERSONA_MAP[personaState]) {
+    return res.status(400).json({ error: 'Geçersiz durum.' });
+  }
+  slot.state.personaState = personaState;
+  if (slot.client && slot.state.loggedIn) {
     try {
-        client.getUserOwnedApps(client.steamID, { includePlayedFreeGames: true }, (err, result) => {
-            if (!err && result && result.apps) {
-                currentState.games = result.apps.map(a => ({
-                    appid: a.appid,
-                    name: a.name || `App ${a.appid}`,
-                    playtime: a.playtime_forever || 0,
-                }));
-                console.log(`🔄 Oyun listesi yenilendi: ${currentState.games.length} oyun.`);
-            }
-        });
-        res.json({ success: true, message: 'Oyun listesi yenileniyor...' });
-    } catch (e) {
-        res.status(500).json({ error: e.message });
+      slot.client.setPersona(PERSONA_MAP[personaState]);
+    } catch { /* ignore */ }
+  }
+  res.json({ success: true, personaState });
+});
+
+// ─── Slot Bazlı Oyun / Saat Kasma İşlemleri ──────────────────────────────────
+
+app.post('/api/slots/:slotId/idle/start', (req, res) => {
+  const slot = getSlotOr404(req, res);
+  if (!slot) return;
+
+  const { appids } = req.body || {};
+  if (!slot.client || !slot.state.loggedIn) {
+    return res.status(400).json({ error: 'Bu slotta Steam hesabı bağlı değil.' });
+  }
+  if (!Array.isArray(appids) || appids.length === 0) {
+    return res.status(400).json({ error: 'En az bir oyun seçin.' });
+  }
+
+  const games = Array.from(new Set(
+    appids
+      .map((id) => parseInt(id, 10))
+      .filter((id) => Number.isFinite(id) && id > 0)
+  )).slice(0, MAX_SIMULTANEOUS_GAMES);
+
+  if (games.length === 0) {
+    return res.status(400).json({ error: 'Geçerli bir Steam AppID seçin.' });
+  }
+
+  // Eğer zaten başka bir oyun oynanıyorsa önceki oturumu geçmişe kaydet
+  if (slot.state.idlingGames.length > 0) {
+    recordIdleHistoryIfEligible(slot);
+  }
+
+  const desiredPersona = PERSONA_MAP[slot.state.personaState] || SteamUser.EPersonaState.Online;
+  try { slot.client.setPersona(desiredPersona); } catch { /* ignore */ }
+  slot.client.gamesPlayed(games);
+
+  slot.state.idlingGames = games;
+  slot.state.startTime = Date.now();
+  slot.state.totalIdleTime = 0;
+
+  if (slot.idleTimer) clearInterval(slot.idleTimer);
+  slot.idleTimer = setInterval(() => {
+    if (slot.state.startTime) {
+      slot.state.totalIdleTime = Math.floor((Date.now() - slot.state.startTime) / 1000);
     }
+  }, 1000);
+
+  console.log(`🎮 [${slot.id}] (${slot.state.displayName || slot.state.username}) oynuyor: [${games.join(', ')}]`);
+  res.json({ success: true, idling: games });
 });
 
-// Geçmişi getir
-app.get('/api/history', (req, res) => {
-    res.json(loadHistory());
+app.post('/api/slots/:slotId/idle/stop', (req, res) => {
+  const slot = getSlotOr404(req, res);
+  if (!slot) return;
+
+  if (!slot.client || !slot.state.loggedIn) {
+    return res.status(400).json({ error: 'Bu slotta Steam hesabı bağlı değil.' });
+  }
+
+  recordIdleHistoryIfEligible(slot);
+
+  try { slot.client.gamesPlayed([]); } catch { /* ignore */ }
+  slot.state.idlingGames = [];
+  slot.state.startTime = null;
+  slot.state.totalIdleTime = 0;
+  if (slot.idleTimer) {
+    clearInterval(slot.idleTimer);
+    slot.idleTimer = null;
+  }
+
+  // Kütüphane oynama sürelerini arka planda tazele
+  setTimeout(() => {
+    if (slot.client && slot.state.loggedIn) {
+      fetchSlotGames(slot, slot.client);
+    }
+  }, 1500);
+
+  res.json({ success: true });
 });
 
-// Geçmişi temizle
-app.delete('/api/history', (req, res) => {
-    fs.writeFileSync(HISTORY_FILE, JSON.stringify([], null, 2));
-    res.json({ success: true });
+// Manuel / Steam Store'dan oyun ekle
+app.post('/api/slots/:slotId/games/add', (req, res) => {
+  const slot = getSlotOr404(req, res);
+  if (!slot) return;
+
+  const { appid, name } = req.body || {};
+  const id = parseInt(appid, 10);
+  if (!Number.isFinite(id) || id <= 0) {
+    return res.status(400).json({ error: 'Geçerli bir AppID gerekli.' });
+  }
+
+  const game = { appid: id, name: (name || '').trim() || `App ${id}`, playtime: 0, custom: true };
+  if (!slot.state.games.some((g) => g.appid === id)) {
+    slot.state.games.unshift(game);
+  }
+  const accountKey = slot.state.username || slot.state.steamId;
+  if (accountKey) {
+    saveCustomGameForAccount(accountKey, game);
+  }
+  res.json({ success: true, game });
 });
 
-// Tek geçmiş kaydını sil
+// Oyun listesini Steam'den yenile
+app.post('/api/slots/:slotId/games/refresh', (req, res) => {
+  const slot = getSlotOr404(req, res);
+  if (!slot) return;
+
+  if (!slot.client || !slot.state.loggedIn) {
+    return res.status(400).json({ error: 'Bu slotta Steam hesabı bağlı değil.' });
+  }
+  fetchSlotGames(slot, slot.client);
+  res.json({ success: true });
+});
+
+// ─── Toplu İşlemler ──────────────────────────────────────────────────────────
+app.post('/api/idle/stop-all', (_req, res) => {
+  for (const slot of slots.values()) {
+    if (slot.client && slot.state.loggedIn && slot.state.idlingGames.length > 0) {
+      recordIdleHistoryIfEligible(slot);
+      try { slot.client.gamesPlayed([]); } catch { /* ignore */ }
+      slot.state.idlingGames = [];
+      slot.state.startTime = null;
+      slot.state.totalIdleTime = 0;
+      if (slot.idleTimer) {
+        clearInterval(slot.idleTimer);
+        slot.idleTimer = null;
+      }
+    }
+  }
+  res.json({ success: true });
+});
+
+app.post('/api/logout-all', (_req, res) => {
+  for (const slot of slots.values()) {
+    resetSlot(slot);
+  }
+  res.json({ success: true });
+});
+
+// ─── Steam Store Oyun Arama ──────────────────────────────────────────────────
+app.get('/api/store/search', async (req, res) => {
+  const q = String(req.query.q || '').trim();
+  if (q.length < 2) return res.json([]);
+  try {
+    const response = await axios.get('https://store.steampowered.com/api/storesearch/', {
+      params: { term: q, l: 'english', cc: 'US' },
+      timeout: 6000,
+    });
+    const items = Array.isArray(response.data?.items) ? response.data.items : [];
+    const mapped = items.slice(0, 12).map((item) => ({
+      appid: item.id,
+      name: item.name,
+      image: item.tiny_image || `https://cdn.cloudflare.steamstatic.com/steam/apps/${item.id}/capsule_sm_120.jpg`,
+    }));
+    res.json(mapped);
+  } catch (e) {
+    console.error('Steam store search hatası:', e.message);
+    res.status(502).json({ error: 'Steam Mağazası araması şu an yanıt vermiyor.' });
+  }
+});
+
+// ─── Geçmiş API ──────────────────────────────────────────────────────────────
+app.get('/api/history', (_req, res) => {
+  res.json(loadHistory());
+});
+
+app.delete('/api/history', (_req, res) => {
+  writeJsonSafe(HISTORY_FILE, []);
+  res.json({ success: true });
+});
+
 app.delete('/api/history/:id', (req, res) => {
-    const id = parseInt(req.params.id);
-    const history = loadHistory().filter(h => h.id !== id);
-    fs.writeFileSync(HISTORY_FILE, JSON.stringify(history, null, 2));
-    res.json({ success: true });
+  const id = parseInt(req.params.id, 10);
+  const history = loadHistory().filter((h) => h.id !== id);
+  writeJsonSafe(HISTORY_FILE, history);
+  res.json({ success: true });
 });
 
-// ─── UI (Vite build) serve ────────────────────────────────────────────────────
-// EXE paketinde frontend'i aynı sunucudan servis eder (http://localhost:3001).
-// Dev modda `npm run dev` zaten Vite ile çalışır; burada sadece dist varsa devreye girer.
+// ─── Frontend Static Serve (EXE / Production Build) ──────────────────────────
 const DIST_DIR = path.join(__dirname, 'dist');
 const DIST_INDEX = path.join(DIST_DIR, 'index.html');
 if (fs.existsSync(DIST_INDEX)) {
-    app.use(express.static(DIST_DIR));
-    // Express 5: '*' path pattern crashes (path-to-regexp). Use a regexp catch-all.
-    app.get(/.*/, (req, res) => {
-        res.sendFile(DIST_INDEX);
-    });
+  app.use(express.static(DIST_DIR));
+  app.get(/.*/, (_req, res) => {
+    res.sendFile(DIST_INDEX);
+  });
+}
+
+// ─── Başlatma & Kapatma ──────────────────────────────────────────────────────
+function shutdownAllSessions() {
+  for (const slot of slots.values()) {
+    resetSlot(slot, { recordHistory: true });
+  }
 }
 
 const PORT = parseInt(process.env.PORT || '3001', 10);
 function startServer(port = PORT) {
-    return app.listen(port, () => {
-        console.log(`✅ Steam Idler Backend çalışıyor: http://localhost:${port}`);
-        const tokens = loadTokens();
-        const count = Object.keys(tokens).length;
-        if (count > 0) {
-            console.log(`💾 ${count} kayıtlı hesap bulundu.`);
-        }
-    });
+  return app.listen(port, '127.0.0.1', () => {
+    console.log(`✅ Steam Idler Multi-Account Backend çalışıyor: http://127.0.0.1:${port}`);
+    const tokens = loadTokens();
+    const count = Object.keys(tokens).length;
+    if (count > 0) {
+      console.log(`💾 ${count} kayıtlı hesap bulundu.`);
+    }
+  });
 }
 
-module.exports = { startServer };
+module.exports = { startServer, shutdownAllSessions };
 
 if (require.main === module) {
-    startServer();
+  startServer();
 }
 
-// Crash'leri yakala, backend durmasın
+process.on('SIGINT', () => {
+  shutdownAllSessions();
+  process.exit(0);
+});
+
+process.on('SIGTERM', () => {
+  shutdownAllSessions();
+  process.exit(0);
+});
+
 process.on('uncaughtException', (err) => {
-    console.error('⚠️  Yakalanmamış hata (backend çalışmaya devam ediyor):', err.message);
-    currentState.status = 'error';
-    currentState.errorMessage = 'Sunucu hatası: ' + err.message;
-    currentState.loggedIn = false;
+  console.error('⚠️ Yakalanmamış hata (backend çalışmaya devam ediyor):', err.message);
 });
 
 process.on('unhandledRejection', (reason) => {
-    console.error('⚠️  İşlenmeyen Promise hatası:', reason?.message || reason);
+  console.error('⚠️ İşlenmeyen Promise hatası:', reason?.message || reason);
 });
-=======
-const express = require('express');
-const cors = require('cors');
-const SteamUser = require('steam-user');
-const SteamTotp = require('steam-totp');
-const { LoginSession, EAuthTokenPlatformType } = require('steam-session');
-const QRCode = require('qrcode');
-const fs = require('fs');
-const path = require('path');
-
-const app = express();
-app.use(cors());
-app.use(express.json());
-
-// ─── Dosya yolları ───────────────────────────────────────────────────────────
-const DATA_DIR = process.env.STEAM_IDLER_DATA_DIR || __dirname;
-try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (e) { }
-const TOKENS_FILE = path.join(DATA_DIR, '.steam_tokens.json');
-const HISTORY_FILE = path.join(DATA_DIR, '.idle_history.json');
-const SETTINGS_FILE = path.join(DATA_DIR, '.settings.json');
-
-function loadSettings() {
-    try {
-        if (fs.existsSync(SETTINGS_FILE)) {
-            const parsed = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
-            return {
-                rememberMe: Boolean(parsed?.rememberMe),
-            };
-        }
-    } catch (e) { }
-    return { rememberMe: false };
-}
-
-function saveSettings(next) {
-    const safe = {
-        rememberMe: Boolean(next?.rememberMe),
-    };
-    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(safe, null, 2));
-    return safe;
-}
-
-function loadHistory() {
-    try {
-        if (fs.existsSync(HISTORY_FILE)) {
-            return JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
-        }
-    } catch (e) { }
-    return [];
-}
-
-function saveHistory(entry) {
-    const history = loadHistory();
-    history.unshift(entry); // en yenisi başa
-    // max 200 kayıt tut
-    if (history.length > 200) history.length = 200;
-    fs.writeFileSync(HISTORY_FILE, JSON.stringify(history, null, 2));
-}
-
-function loadTokens() {
-    if (!loadSettings().rememberMe) return {};
-    try {
-        if (fs.existsSync(TOKENS_FILE)) {
-            return JSON.parse(fs.readFileSync(TOKENS_FILE, 'utf8'));
-        }
-    } catch (e) { }
-    return {};
-}
-
-function saveToken(username, refreshToken, displayName) {
-    if (!loadSettings().rememberMe) return;
-    const tokens = loadTokens();
-    tokens[username] = { refreshToken, displayName, savedAt: Date.now() };
-    fs.writeFileSync(TOKENS_FILE, JSON.stringify(tokens, null, 2));
-}
-
-function deleteToken(username) {
-    const tokens = loadTokens();
-    delete tokens[username];
-    fs.writeFileSync(TOKENS_FILE, JSON.stringify(tokens, null, 2));
-}
-
-// ─── State ────────────────────────────────────────────────────────────────────
-let client = null;
-let currentState = {
-    loggedIn: false,
-    username: '',
-    steamId: '',
-    displayName: '',
-    avatarUrl: '',
-    idlingGames: [],
-    totalIdleTime: 0,
-    startTime: null,
-    status: 'disconnected',
-    errorMessage: '',
-    games: [],
-    steamGuardRequired: false,
-    steamGuardType: null,
-    qrCodeImage: null,   // base64 PNG
-};
-
-let idleTimer = null;
-let steamGuardCallback = null;
-
-function resetClient() {
-    if (idleTimer) clearInterval(idleTimer);
-    idleTimer = null;
-    if (client) {
-        try { client.logOff(); } catch (e) { }
-        client.removeAllListeners();
-        client = null;
-    }
-    currentState = {
-        loggedIn: false,
-        username: '',
-        steamId: '',
-        displayName: '',
-        avatarUrl: '',
-        idlingGames: [],
-        totalIdleTime: 0,
-        startTime: null,
-        status: 'disconnected',
-        errorMessage: '',
-        games: [],
-        steamGuardRequired: false,
-        steamGuardType: null,
-    };
-    steamGuardCallback = null;
-}
-
-function setupClientEvents(c) {
-    c.on('loggedOn', () => {
-        currentState.status = 'connected';
-        currentState.loggedIn = true;
-        currentState.steamGuardRequired = false;
-        currentState.steamId = c.steamID.toString();
-        c.setPersona(SteamUser.EPersonaState.Online);
-
-        // Avatar + görünen adı getPersonas ile çek
-        try {
-            c.getPersonas([c.steamID], (err, personas) => {
-                if (!err && personas) {
-                    const sid64 = c.steamID.getSteamID64();
-                    const persona = personas[sid64];
-                    if (persona) {
-                        if (persona.player_name) currentState.displayName = persona.player_name;
-                        if (persona.avatar_hash) {
-                            const hash = Buffer.isBuffer(persona.avatar_hash)
-                                ? persona.avatar_hash.toString('hex')
-                                : String(persona.avatar_hash);
-                            if (!/^0+$/.test(hash)) {
-                                currentState.avatarUrl = `https://avatars.steamstatic.com/${hash}_full.jpg`;
-                                console.log('🖼️ Avatar:', currentState.avatarUrl);
-                            }
-                        }
-                    }
-                } else {
-                    console.log('getPersonas hatası:', err?.message);
-                }
-            });
-        } catch (e) {
-            console.error('getPersonas hatası:', e.message);
-        }
-
-        // Sahip olunan oyunları çek
-        try {
-            c.getUserOwnedApps(c.steamID, { includePlayedFreeGames: true }, (err, res) => {
-                if (!err && res && res.apps) {
-                    currentState.games = res.apps.map(a => ({
-                        appid: a.appid,
-                        name: a.name || `App ${a.appid}`,
-                        playtime: a.playtime_forever || 0,  // dakika cinsinden
-                    }));
-                    console.log(`✅ ${currentState.games.length} oyun yüklendi.`);
-                } else {
-                    console.log('Oyun listesi alınamadı:', err?.message || 'boş yanıt');
-                }
-            });
-        } catch (e) {
-            console.error('getOwnedApps hatası:', e.message);
-        }
-    });
-
-    // Refresh token'ı kaydet
-    c.on('refreshToken', (token) => {
-        if (currentState.username) {
-            saveToken(currentState.username, token, currentState.displayName);
-            console.log(`✅ Refresh token kaydedildi: ${currentState.username}`);
-        }
-    });
-
-    c.on('accountInfo', (name) => {
-        currentState.displayName = name;
-        // token'daki displayName'i güncelle
-        if (currentState.username) {
-            const tokens = loadTokens();
-            if (tokens[currentState.username]) {
-                tokens[currentState.username].displayName = name;
-                fs.writeFileSync(TOKENS_FILE, JSON.stringify(tokens, null, 2));
-            }
-        }
-    });
-
-    c.on('steamID', (steamId) => {
-        // loggedOn'da zaten set ediliyor, yedek olarak burada da güncelle
-        currentState.steamId = steamId.toString();
-    });
-
-    c.on('error', (err) => {
-        console.error('Steam error:', err.eresult, err.message);
-        let msg = err.message || 'Bilinmeyen hata';
-        if (err.eresult === 5) msg = 'Kullanıcı adı veya şifre hatalı!';
-        else if (err.eresult === 84) msg = 'Çok fazla giriş denemesi. Lütfen birkaç saat bekleyin.';
-        else if (err.eresult === 65) msg = 'Steam Guard doğrulaması başarısız.';
-        else if (err.eresult === 11 || msg.includes('refreshToken')) {
-            // Token geçersiz olmuş, sil
-            if (currentState.username) deleteToken(currentState.username);
-            msg = 'Kayıtlı oturum süresi dolmuş. Lütfen tekrar giriş yapın.';
-        }
-        currentState.status = 'error';
-        currentState.errorMessage = msg;
-        currentState.loggedIn = false;
-        if (idleTimer) clearInterval(idleTimer);
-    });
-
-    c.on('disconnected', (eresult, msg) => {
-        console.log('Disconnected:', eresult, msg);
-        if (currentState.status === 'connected') {
-            currentState.status = 'disconnected';
-            currentState.loggedIn = false;
-            if (idleTimer) clearInterval(idleTimer);
-        }
-    });
-
-    c.on('steamGuard', (domain, callback, lastCodeWrong) => {
-        console.log('Steam Guard required, domain:', domain);
-        currentState.steamGuardRequired = true;
-        currentState.steamGuardType = domain ? 'email' : 'mobile';
-        currentState.status = 'steamguard';
-        steamGuardCallback = callback;
-    });
-}
-
-// ─── API Routes ───────────────────────────────────────────────────────────────
-
-// Settings (kalıcı)
-app.get('/api/settings', (req, res) => {
-    res.json(loadSettings());
-});
-
-app.put('/api/settings', (req, res) => {
-    const { rememberMe } = req.body || {};
-    const saved = saveSettings({ rememberMe });
-    res.json(saved);
-});
-
-// Mevcut state
-app.get('/api/state', (req, res) => {
-    res.json(currentState);
-});
-
-// Kayıtlı hesapları listele
-app.get('/api/saved-accounts', (req, res) => {
-    if (!loadSettings().rememberMe) return res.json([]);
-    const tokens = loadTokens();
-    const accounts = Object.entries(tokens).map(([username, data]) => ({
-        username,
-        displayName: data.displayName || username,
-        savedAt: data.savedAt,
-    }));
-    res.json(accounts);
-});
-
-// Kayıtlı hesabı sil
-app.delete('/api/saved-accounts/:username', (req, res) => {
-    deleteToken(req.params.username);
-    res.json({ success: true });
-});
-
-// QR Kod ile giriş
-let qrSession = null;
-app.post('/api/login/qr', async (req, res) => {
-    if (client) resetClient();
-    client = new SteamUser({ enablePicsCache: false });
-    setupClientEvents(client);
-
-    currentState.status = 'qr';
-    currentState.qrCodeImage = null;
-
-    try {
-        if (qrSession) {
-            try { qrSession.cancelLoginAttempt(); } catch (e) { }
-        }
-
-        qrSession = new LoginSession(EAuthTokenPlatformType.SteamClient);
-
-        qrSession.on('authenticated', async () => {
-            console.log(`✅ QR okundu. Giriş yapılıyor: ${qrSession.accountName}`);
-            currentState.username = qrSession.accountName;
-            currentState.status = 'connecting';
-            // Alınan refresh token ile steam-user'a gerçek login yapılıyor
-            client.logOn({ refreshToken: qrSession.refreshToken });
-        });
-
-        qrSession.on('timeout', () => {
-            console.log('⏳ QR kodu zaman aşımına uğradı');
-            if (currentState.status === 'qr') {
-                currentState.status = 'error';
-                currentState.errorMessage = 'QR kod süresi doldu. Lütfen yeniden deneyin.';
-            }
-        });
-
-        qrSession.on('error', (err) => {
-            console.log('❌ QR hata:', err.message);
-            currentState.status = 'error';
-            currentState.errorMessage = err.message;
-        });
-
-        const result = await qrSession.startWithQR();
-
-        currentState.qrCodeImage = await QRCode.toDataURL(result.qrChallengeUrl, {
-            width: 240,
-            margin: 2,
-            color: { dark: '#000000', light: '#ffffff' },
-        });
-
-        console.log('✅ Yeni QR kod oluşturuldu.');
-        res.json({ success: true, message: 'QR kod hazır' });
-    } catch (e) {
-        console.error('QR Başlatma Hatası:', e.message);
-        currentState.status = 'error';
-        currentState.errorMessage = e.message;
-        res.status(500).json({ error: e.message });
-    }
-});
-
-// Token ile giriş (şifre olmadan)
-app.post('/api/login/token', (req, res) => {
-    if (!loadSettings().rememberMe) {
-        return res.status(403).json({ error: 'Beni hatırla kapalıyken kayıtlı oturum kullanılamaz.' });
-    }
-    const { username } = req.body;
-    if (!username) return res.status(400).json({ error: 'Kullanıcı adı gerekli.' });
-
-    const tokens = loadTokens();
-    const saved = tokens[username];
-    if (!saved || !saved.refreshToken) {
-        return res.status(404).json({ error: 'Bu hesap için kayıtlı oturum bulunamadı.' });
-    }
-
-    if (client) resetClient();
-    client = new SteamUser({ enablePicsCache: false });
-    setupClientEvents(client);
-    currentState.status = 'connecting';
-    currentState.username = username;
-    currentState.displayName = saved.displayName || username;
-
-    try {
-        client.logOn({ refreshToken: saved.refreshToken });
-        res.json({ success: true, message: 'Token ile giriş deneniyor...' });
-    } catch (e) {
-        currentState.status = 'error';
-        currentState.errorMessage = e.message;
-        res.status(500).json({ error: e.message });
-    }
-});
-
-// Normal giriş (kullanıcı adı + şifre)
-app.post('/api/login', (req, res) => {
-    const { username, password, sharedSecret } = req.body;
-    if (!username || !password) {
-        return res.status(400).json({ error: 'Kullanıcı adı ve şifre gerekli.' });
-    }
-
-    if (client) resetClient();
-    client = new SteamUser({ enablePicsCache: false });
-    setupClientEvents(client);
-    currentState.status = 'connecting';
-    currentState.username = username;
-
-    const loginDetails = { accountName: username, password };
-
-    if (sharedSecret && sharedSecret.trim()) {
-        try {
-            loginDetails.twoFactorCode = SteamTotp.generateAuthCode(sharedSecret.trim());
-        } catch (e) {
-            console.error('TOTP error:', e);
-        }
-    }
-
-    try {
-        client.logOn(loginDetails);
-        res.json({ success: true, message: 'Giriş isteği gönderildi.' });
-    } catch (e) {
-        currentState.status = 'error';
-        currentState.errorMessage = e.message;
-        res.status(500).json({ error: e.message });
-    }
-});
-
-// Steam Guard kodu gönder
-app.post('/api/steamguard', (req, res) => {
-    const { code } = req.body;
-    if (!code) return res.status(400).json({ error: 'Kod gerekli.' });
-    if (!steamGuardCallback) return res.status(400).json({ error: 'Steam Guard beklemiyor.' });
-    steamGuardCallback(code);
-    steamGuardCallback = null;
-    currentState.steamGuardRequired = false;
-    currentState.status = 'connecting';
-    res.json({ success: true });
-});
-
-// Saat kasımını başlat
-app.post('/api/idle/start', (req, res) => {
-    const { appids } = req.body;
-    if (!client || !currentState.loggedIn) {
-        return res.status(400).json({ error: 'Steam\'e giriş yapılmamış.' });
-    }
-    if (!appids || !appids.length) {
-        return res.status(400).json({ error: 'En az bir oyun seçin.' });
-    }
-
-    const games = appids.map(id => parseInt(id));
-    client.gamesPlayed(games);
-    currentState.idlingGames = games;
-    currentState.startTime = Date.now();
-
-    if (idleTimer) clearInterval(idleTimer);
-    idleTimer = setInterval(() => {
-        if (currentState.startTime) {
-            currentState.totalIdleTime = Math.floor((Date.now() - currentState.startTime) / 1000);
-        }
-    }, 1000);
-
-    res.json({ success: true, idling: games });
-});
-
-// Saat kasımını durdur
-app.post('/api/idle/stop', (req, res) => {
-    if (!client || !currentState.loggedIn) {
-        return res.status(400).json({ error: 'Steam\'e giriş yapılmamış.' });
-    }
-
-    // Oturumu geçmişe kaydet (en az 10 saniye süreli)
-    if (currentState.idlingGames.length > 0 && currentState.totalIdleTime >= 10) {
-        const gameDetails = currentState.idlingGames.map(id => {
-            const g = currentState.games.find(g => g.appid === id);
-            return { appid: id, name: g ? g.name : `App ${id}` };
-        });
-        saveHistory({
-            id: Date.now(),
-            date: new Date().toISOString(),
-            username: currentState.username,
-            displayName: currentState.displayName,
-            games: gameDetails,
-            durationSeconds: currentState.totalIdleTime,
-            startTime: currentState.startTime,
-        });
-        console.log(`📋 Geçmiş kaydedildi: ${gameDetails.map(g => g.name).join(', ')} — ${currentState.totalIdleTime}s`);
-    }
-
-    client.gamesPlayed([]);
-    currentState.idlingGames = [];
-    currentState.startTime = null;
-    currentState.totalIdleTime = 0;
-    if (idleTimer) clearInterval(idleTimer);
-    idleTimer = null;
-    res.json({ success: true });
-});
-
-// Çıkış yap
-app.post('/api/logout', (req, res) => {
-    resetClient();
-    res.json({ success: true });
-});
-
-// Manuel oyun ekle
-app.post('/api/games/add', (req, res) => {
-    const { appid, name } = req.body;
-    if (!appid) return res.status(400).json({ error: 'AppID gerekli.' });
-    const id = parseInt(appid);
-    const exists = currentState.games.find(g => g.appid === id);
-    if (!exists) {
-        currentState.games.push({ appid: id, name: name || `App ${id}`, playtime: 0 });
-    }
-    res.json({ success: true });
-});
-
-// Oyun listesini Steam'den yenile (playtime dahil)
-app.post('/api/games/refresh', (req, res) => {
-    if (!client || !currentState.loggedIn) {
-        return res.status(400).json({ error: 'Steam\'e giriş yapılmamış.' });
-    }
-    try {
-        client.getUserOwnedApps(client.steamID, { includePlayedFreeGames: true }, (err, result) => {
-            if (!err && result && result.apps) {
-                currentState.games = result.apps.map(a => ({
-                    appid: a.appid,
-                    name: a.name || `App ${a.appid}`,
-                    playtime: a.playtime_forever || 0,
-                }));
-                console.log(`🔄 Oyun listesi yenilendi: ${currentState.games.length} oyun.`);
-            }
-        });
-        res.json({ success: true, message: 'Oyun listesi yenileniyor...' });
-    } catch (e) {
-        res.status(500).json({ error: e.message });
-    }
-});
-
-// Geçmişi getir
-app.get('/api/history', (req, res) => {
-    res.json(loadHistory());
-});
-
-// Geçmişi temizle
-app.delete('/api/history', (req, res) => {
-    fs.writeFileSync(HISTORY_FILE, JSON.stringify([], null, 2));
-    res.json({ success: true });
-});
-
-// Tek geçmiş kaydını sil
-app.delete('/api/history/:id', (req, res) => {
-    const id = parseInt(req.params.id);
-    const history = loadHistory().filter(h => h.id !== id);
-    fs.writeFileSync(HISTORY_FILE, JSON.stringify(history, null, 2));
-    res.json({ success: true });
-});
-
-// ─── UI (Vite build) serve ────────────────────────────────────────────────────
-// EXE paketinde frontend'i aynı sunucudan servis eder (http://localhost:3001).
-// Dev modda `npm run dev` zaten Vite ile çalışır; burada sadece dist varsa devreye girer.
-const DIST_DIR = path.join(__dirname, 'dist');
-const DIST_INDEX = path.join(DIST_DIR, 'index.html');
-if (fs.existsSync(DIST_INDEX)) {
-    app.use(express.static(DIST_DIR));
-    // Express 5: '*' path pattern crashes (path-to-regexp). Use a regexp catch-all.
-    app.get(/.*/, (req, res) => {
-        res.sendFile(DIST_INDEX);
-    });
-}
-
-const PORT = parseInt(process.env.PORT || '3001', 10);
-function startServer(port = PORT) {
-    return app.listen(port, () => {
-        console.log(`✅ Steam Idler Backend çalışıyor: http://localhost:${port}`);
-        const tokens = loadTokens();
-        const count = Object.keys(tokens).length;
-        if (count > 0) {
-            console.log(`💾 ${count} kayıtlı hesap bulundu.`);
-        }
-    });
-}
-
-module.exports = { startServer };
-
-if (require.main === module) {
-    startServer();
-}
-
-// Crash'leri yakala, backend durmasın
-process.on('uncaughtException', (err) => {
-    console.error('⚠️  Yakalanmamış hata (backend çalışmaya devam ediyor):', err.message);
-    currentState.status = 'error';
-    currentState.errorMessage = 'Sunucu hatası: ' + err.message;
-    currentState.loggedIn = false;
-});
-
-process.on('unhandledRejection', (reason) => {
-    console.error('⚠️  İşlenmeyen Promise hatası:', reason?.message || reason);
-});
->>>>>>> 574898003af52a298657ea6ae633aa6996776ea6
-=======
-const express = require('express');
-const cors = require('cors');
-const SteamUser = require('steam-user');
-const SteamTotp = require('steam-totp');
-const { LoginSession, EAuthTokenPlatformType } = require('steam-session');
-const QRCode = require('qrcode');
-const fs = require('fs');
-const path = require('path');
-
-const app = express();
-app.use(cors());
-app.use(express.json());
-
-// ─── Dosya yolları ───────────────────────────────────────────────────────────
-const DATA_DIR = process.env.STEAM_IDLER_DATA_DIR || __dirname;
-try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (e) { }
-const TOKENS_FILE = path.join(DATA_DIR, '.steam_tokens.json');
-const HISTORY_FILE = path.join(DATA_DIR, '.idle_history.json');
-const SETTINGS_FILE = path.join(DATA_DIR, '.settings.json');
-
-function loadSettings() {
-    try {
-        if (fs.existsSync(SETTINGS_FILE)) {
-            const parsed = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
-            return {
-                rememberMe: Boolean(parsed?.rememberMe),
-            };
-        }
-    } catch (e) { }
-    return { rememberMe: false };
-}
-
-function saveSettings(next) {
-    const safe = {
-        rememberMe: Boolean(next?.rememberMe),
-    };
-    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(safe, null, 2));
-    return safe;
-}
-
-function loadHistory() {
-    try {
-        if (fs.existsSync(HISTORY_FILE)) {
-            return JSON.parse(fs.readFileSync(HISTORY_FILE, 'utf8'));
-        }
-    } catch (e) { }
-    return [];
-}
-
-function saveHistory(entry) {
-    const history = loadHistory();
-    history.unshift(entry); // en yenisi başa
-    // max 200 kayıt tut
-    if (history.length > 200) history.length = 200;
-    fs.writeFileSync(HISTORY_FILE, JSON.stringify(history, null, 2));
-}
-
-function loadTokens() {
-    if (!loadSettings().rememberMe) return {};
-    try {
-        if (fs.existsSync(TOKENS_FILE)) {
-            return JSON.parse(fs.readFileSync(TOKENS_FILE, 'utf8'));
-        }
-    } catch (e) { }
-    return {};
-}
-
-function saveToken(username, refreshToken, displayName) {
-    if (!loadSettings().rememberMe) return;
-    const tokens = loadTokens();
-    tokens[username] = { refreshToken, displayName, savedAt: Date.now() };
-    fs.writeFileSync(TOKENS_FILE, JSON.stringify(tokens, null, 2));
-}
-
-function deleteToken(username) {
-    const tokens = loadTokens();
-    delete tokens[username];
-    fs.writeFileSync(TOKENS_FILE, JSON.stringify(tokens, null, 2));
-}
-
-// ─── State ────────────────────────────────────────────────────────────────────
-let client = null;
-let currentState = {
-    loggedIn: false,
-    username: '',
-    steamId: '',
-    displayName: '',
-    avatarUrl: '',
-    idlingGames: [],
-    totalIdleTime: 0,
-    startTime: null,
-    status: 'disconnected',
-    errorMessage: '',
-    games: [],
-    steamGuardRequired: false,
-    steamGuardType: null,
-    qrCodeImage: null,   // base64 PNG
-};
-
-let idleTimer = null;
-let steamGuardCallback = null;
-
-function resetClient() {
-    if (idleTimer) clearInterval(idleTimer);
-    idleTimer = null;
-    if (client) {
-        try { client.logOff(); } catch (e) { }
-        client.removeAllListeners();
-        client = null;
-    }
-    currentState = {
-        loggedIn: false,
-        username: '',
-        steamId: '',
-        displayName: '',
-        avatarUrl: '',
-        idlingGames: [],
-        totalIdleTime: 0,
-        startTime: null,
-        status: 'disconnected',
-        errorMessage: '',
-        games: [],
-        steamGuardRequired: false,
-        steamGuardType: null,
-    };
-    steamGuardCallback = null;
-}
-
-function setupClientEvents(c) {
-    c.on('loggedOn', () => {
-        currentState.status = 'connected';
-        currentState.loggedIn = true;
-        currentState.steamGuardRequired = false;
-        currentState.steamId = c.steamID.toString();
-        c.setPersona(SteamUser.EPersonaState.Online);
-
-        // Avatar + görünen adı getPersonas ile çek
-        try {
-            c.getPersonas([c.steamID], (err, personas) => {
-                if (!err && personas) {
-                    const sid64 = c.steamID.getSteamID64();
-                    const persona = personas[sid64];
-                    if (persona) {
-                        if (persona.player_name) currentState.displayName = persona.player_name;
-                        if (persona.avatar_hash) {
-                            const hash = Buffer.isBuffer(persona.avatar_hash)
-                                ? persona.avatar_hash.toString('hex')
-                                : String(persona.avatar_hash);
-                            if (!/^0+$/.test(hash)) {
-                                currentState.avatarUrl = `https://avatars.steamstatic.com/${hash}_full.jpg`;
-                                console.log('🖼️ Avatar:', currentState.avatarUrl);
-                            }
-                        }
-                    }
-                } else {
-                    console.log('getPersonas hatası:', err?.message);
-                }
-            });
-        } catch (e) {
-            console.error('getPersonas hatası:', e.message);
-        }
-
-        // Sahip olunan oyunları çek
-        try {
-            c.getUserOwnedApps(c.steamID, { includePlayedFreeGames: true }, (err, res) => {
-                if (!err && res && res.apps) {
-                    currentState.games = res.apps.map(a => ({
-                        appid: a.appid,
-                        name: a.name || `App ${a.appid}`,
-                        playtime: a.playtime_forever || 0,  // dakika cinsinden
-                    }));
-                    console.log(`✅ ${currentState.games.length} oyun yüklendi.`);
-                } else {
-                    console.log('Oyun listesi alınamadı:', err?.message || 'boş yanıt');
-                }
-            });
-        } catch (e) {
-            console.error('getOwnedApps hatası:', e.message);
-        }
-    });
-
-    // Refresh token'ı kaydet
-    c.on('refreshToken', (token) => {
-        if (currentState.username) {
-            saveToken(currentState.username, token, currentState.displayName);
-            console.log(`✅ Refresh token kaydedildi: ${currentState.username}`);
-        }
-    });
-
-    c.on('accountInfo', (name) => {
-        currentState.displayName = name;
-        // token'daki displayName'i güncelle
-        if (currentState.username) {
-            const tokens = loadTokens();
-            if (tokens[currentState.username]) {
-                tokens[currentState.username].displayName = name;
-                fs.writeFileSync(TOKENS_FILE, JSON.stringify(tokens, null, 2));
-            }
-        }
-    });
-
-    c.on('steamID', (steamId) => {
-        // loggedOn'da zaten set ediliyor, yedek olarak burada da güncelle
-        currentState.steamId = steamId.toString();
-    });
-
-    c.on('error', (err) => {
-        console.error('Steam error:', err.eresult, err.message);
-        let msg = err.message || 'Bilinmeyen hata';
-        if (err.eresult === 5) msg = 'Kullanıcı adı veya şifre hatalı!';
-        else if (err.eresult === 84) msg = 'Çok fazla giriş denemesi. Lütfen birkaç saat bekleyin.';
-        else if (err.eresult === 65) msg = 'Steam Guard doğrulaması başarısız.';
-        else if (err.eresult === 11 || msg.includes('refreshToken')) {
-            // Token geçersiz olmuş, sil
-            if (currentState.username) deleteToken(currentState.username);
-            msg = 'Kayıtlı oturum süresi dolmuş. Lütfen tekrar giriş yapın.';
-        }
-        currentState.status = 'error';
-        currentState.errorMessage = msg;
-        currentState.loggedIn = false;
-        if (idleTimer) clearInterval(idleTimer);
-    });
-
-    c.on('disconnected', (eresult, msg) => {
-        console.log('Disconnected:', eresult, msg);
-        if (currentState.status === 'connected') {
-            currentState.status = 'disconnected';
-            currentState.loggedIn = false;
-            if (idleTimer) clearInterval(idleTimer);
-        }
-    });
-
-    c.on('steamGuard', (domain, callback, lastCodeWrong) => {
-        console.log('Steam Guard required, domain:', domain);
-        currentState.steamGuardRequired = true;
-        currentState.steamGuardType = domain ? 'email' : 'mobile';
-        currentState.status = 'steamguard';
-        steamGuardCallback = callback;
-    });
-}
-
-// ─── API Routes ───────────────────────────────────────────────────────────────
-
-// Settings (kalıcı)
-app.get('/api/settings', (req, res) => {
-    res.json(loadSettings());
-});
-
-app.put('/api/settings', (req, res) => {
-    const { rememberMe } = req.body || {};
-    const saved = saveSettings({ rememberMe });
-    res.json(saved);
-});
-
-// Mevcut state
-app.get('/api/state', (req, res) => {
-    res.json(currentState);
-});
-
-// Kayıtlı hesapları listele
-app.get('/api/saved-accounts', (req, res) => {
-    if (!loadSettings().rememberMe) return res.json([]);
-    const tokens = loadTokens();
-    const accounts = Object.entries(tokens).map(([username, data]) => ({
-        username,
-        displayName: data.displayName || username,
-        savedAt: data.savedAt,
-    }));
-    res.json(accounts);
-});
-
-// Kayıtlı hesabı sil
-app.delete('/api/saved-accounts/:username', (req, res) => {
-    deleteToken(req.params.username);
-    res.json({ success: true });
-});
-
-// QR Kod ile giriş
-let qrSession = null;
-app.post('/api/login/qr', async (req, res) => {
-    if (client) resetClient();
-    client = new SteamUser({ enablePicsCache: false });
-    setupClientEvents(client);
-
-    currentState.status = 'qr';
-    currentState.qrCodeImage = null;
-
-    try {
-        if (qrSession) {
-            try { qrSession.cancelLoginAttempt(); } catch (e) { }
-        }
-
-        qrSession = new LoginSession(EAuthTokenPlatformType.SteamClient);
-
-        qrSession.on('authenticated', async () => {
-            console.log(`✅ QR okundu. Giriş yapılıyor: ${qrSession.accountName}`);
-            currentState.username = qrSession.accountName;
-            currentState.status = 'connecting';
-            // Alınan refresh token ile steam-user'a gerçek login yapılıyor
-            client.logOn({ refreshToken: qrSession.refreshToken });
-        });
-
-        qrSession.on('timeout', () => {
-            console.log('⏳ QR kodu zaman aşımına uğradı');
-            if (currentState.status === 'qr') {
-                currentState.status = 'error';
-                currentState.errorMessage = 'QR kod süresi doldu. Lütfen yeniden deneyin.';
-            }
-        });
-
-        qrSession.on('error', (err) => {
-            console.log('❌ QR hata:', err.message);
-            currentState.status = 'error';
-            currentState.errorMessage = err.message;
-        });
-
-        const result = await qrSession.startWithQR();
-
-        currentState.qrCodeImage = await QRCode.toDataURL(result.qrChallengeUrl, {
-            width: 240,
-            margin: 2,
-            color: { dark: '#000000', light: '#ffffff' },
-        });
-
-        console.log('✅ Yeni QR kod oluşturuldu.');
-        res.json({ success: true, message: 'QR kod hazır' });
-    } catch (e) {
-        console.error('QR Başlatma Hatası:', e.message);
-        currentState.status = 'error';
-        currentState.errorMessage = e.message;
-        res.status(500).json({ error: e.message });
-    }
-});
-
-// Token ile giriş (şifre olmadan)
-app.post('/api/login/token', (req, res) => {
-    if (!loadSettings().rememberMe) {
-        return res.status(403).json({ error: 'Beni hatırla kapalıyken kayıtlı oturum kullanılamaz.' });
-    }
-    const { username } = req.body;
-    if (!username) return res.status(400).json({ error: 'Kullanıcı adı gerekli.' });
-
-    const tokens = loadTokens();
-    const saved = tokens[username];
-    if (!saved || !saved.refreshToken) {
-        return res.status(404).json({ error: 'Bu hesap için kayıtlı oturum bulunamadı.' });
-    }
-
-    if (client) resetClient();
-    client = new SteamUser({ enablePicsCache: false });
-    setupClientEvents(client);
-    currentState.status = 'connecting';
-    currentState.username = username;
-    currentState.displayName = saved.displayName || username;
-
-    try {
-        client.logOn({ refreshToken: saved.refreshToken });
-        res.json({ success: true, message: 'Token ile giriş deneniyor...' });
-    } catch (e) {
-        currentState.status = 'error';
-        currentState.errorMessage = e.message;
-        res.status(500).json({ error: e.message });
-    }
-});
-
-// Normal giriş (kullanıcı adı + şifre)
-app.post('/api/login', (req, res) => {
-    const { username, password, sharedSecret } = req.body;
-    if (!username || !password) {
-        return res.status(400).json({ error: 'Kullanıcı adı ve şifre gerekli.' });
-    }
-
-    if (client) resetClient();
-    client = new SteamUser({ enablePicsCache: false });
-    setupClientEvents(client);
-    currentState.status = 'connecting';
-    currentState.username = username;
-
-    const loginDetails = { accountName: username, password };
-
-    if (sharedSecret && sharedSecret.trim()) {
-        try {
-            loginDetails.twoFactorCode = SteamTotp.generateAuthCode(sharedSecret.trim());
-        } catch (e) {
-            console.error('TOTP error:', e);
-        }
-    }
-
-    try {
-        client.logOn(loginDetails);
-        res.json({ success: true, message: 'Giriş isteği gönderildi.' });
-    } catch (e) {
-        currentState.status = 'error';
-        currentState.errorMessage = e.message;
-        res.status(500).json({ error: e.message });
-    }
-});
-
-// Steam Guard kodu gönder
-app.post('/api/steamguard', (req, res) => {
-    const { code } = req.body;
-    if (!code) return res.status(400).json({ error: 'Kod gerekli.' });
-    if (!steamGuardCallback) return res.status(400).json({ error: 'Steam Guard beklemiyor.' });
-    steamGuardCallback(code);
-    steamGuardCallback = null;
-    currentState.steamGuardRequired = false;
-    currentState.status = 'connecting';
-    res.json({ success: true });
-});
-
-// Saat kasımını başlat
-app.post('/api/idle/start', (req, res) => {
-    const { appids } = req.body;
-    if (!client || !currentState.loggedIn) {
-        return res.status(400).json({ error: 'Steam\'e giriş yapılmamış.' });
-    }
-    if (!appids || !appids.length) {
-        return res.status(400).json({ error: 'En az bir oyun seçin.' });
-    }
-
-    const games = appids.map(id => parseInt(id));
-    client.gamesPlayed(games);
-    currentState.idlingGames = games;
-    currentState.startTime = Date.now();
-
-    if (idleTimer) clearInterval(idleTimer);
-    idleTimer = setInterval(() => {
-        if (currentState.startTime) {
-            currentState.totalIdleTime = Math.floor((Date.now() - currentState.startTime) / 1000);
-        }
-    }, 1000);
-
-    res.json({ success: true, idling: games });
-});
-
-// Saat kasımını durdur
-app.post('/api/idle/stop', (req, res) => {
-    if (!client || !currentState.loggedIn) {
-        return res.status(400).json({ error: 'Steam\'e giriş yapılmamış.' });
-    }
-
-    // Oturumu geçmişe kaydet (en az 10 saniye süreli)
-    if (currentState.idlingGames.length > 0 && currentState.totalIdleTime >= 10) {
-        const gameDetails = currentState.idlingGames.map(id => {
-            const g = currentState.games.find(g => g.appid === id);
-            return { appid: id, name: g ? g.name : `App ${id}` };
-        });
-        saveHistory({
-            id: Date.now(),
-            date: new Date().toISOString(),
-            username: currentState.username,
-            displayName: currentState.displayName,
-            games: gameDetails,
-            durationSeconds: currentState.totalIdleTime,
-            startTime: currentState.startTime,
-        });
-        console.log(`📋 Geçmiş kaydedildi: ${gameDetails.map(g => g.name).join(', ')} — ${currentState.totalIdleTime}s`);
-    }
-
-    client.gamesPlayed([]);
-    currentState.idlingGames = [];
-    currentState.startTime = null;
-    currentState.totalIdleTime = 0;
-    if (idleTimer) clearInterval(idleTimer);
-    idleTimer = null;
-    res.json({ success: true });
-});
-
-// Çıkış yap
-app.post('/api/logout', (req, res) => {
-    resetClient();
-    res.json({ success: true });
-});
-
-// Manuel oyun ekle
-app.post('/api/games/add', (req, res) => {
-    const { appid, name } = req.body;
-    if (!appid) return res.status(400).json({ error: 'AppID gerekli.' });
-    const id = parseInt(appid);
-    const exists = currentState.games.find(g => g.appid === id);
-    if (!exists) {
-        currentState.games.push({ appid: id, name: name || `App ${id}`, playtime: 0 });
-    }
-    res.json({ success: true });
-});
-
-// Oyun listesini Steam'den yenile (playtime dahil)
-app.post('/api/games/refresh', (req, res) => {
-    if (!client || !currentState.loggedIn) {
-        return res.status(400).json({ error: 'Steam\'e giriş yapılmamış.' });
-    }
-    try {
-        client.getUserOwnedApps(client.steamID, { includePlayedFreeGames: true }, (err, result) => {
-            if (!err && result && result.apps) {
-                currentState.games = result.apps.map(a => ({
-                    appid: a.appid,
-                    name: a.name || `App ${a.appid}`,
-                    playtime: a.playtime_forever || 0,
-                }));
-                console.log(`🔄 Oyun listesi yenilendi: ${currentState.games.length} oyun.`);
-            }
-        });
-        res.json({ success: true, message: 'Oyun listesi yenileniyor...' });
-    } catch (e) {
-        res.status(500).json({ error: e.message });
-    }
-});
-
-// Geçmişi getir
-app.get('/api/history', (req, res) => {
-    res.json(loadHistory());
-});
-
-// Geçmişi temizle
-app.delete('/api/history', (req, res) => {
-    fs.writeFileSync(HISTORY_FILE, JSON.stringify([], null, 2));
-    res.json({ success: true });
-});
-
-// Tek geçmiş kaydını sil
-app.delete('/api/history/:id', (req, res) => {
-    const id = parseInt(req.params.id);
-    const history = loadHistory().filter(h => h.id !== id);
-    fs.writeFileSync(HISTORY_FILE, JSON.stringify(history, null, 2));
-    res.json({ success: true });
-});
-
-// ─── UI (Vite build) serve ────────────────────────────────────────────────────
-// EXE paketinde frontend'i aynı sunucudan servis eder (http://localhost:3001).
-// Dev modda `npm run dev` zaten Vite ile çalışır; burada sadece dist varsa devreye girer.
-const DIST_DIR = path.join(__dirname, 'dist');
-const DIST_INDEX = path.join(DIST_DIR, 'index.html');
-if (fs.existsSync(DIST_INDEX)) {
-    app.use(express.static(DIST_DIR));
-    // Express 5: '*' path pattern crashes (path-to-regexp). Use a regexp catch-all.
-    app.get(/.*/, (req, res) => {
-        res.sendFile(DIST_INDEX);
-    });
-}
-
-const PORT = parseInt(process.env.PORT || '3001', 10);
-function startServer(port = PORT) {
-    return app.listen(port, () => {
-        console.log(`✅ Steam Idler Backend çalışıyor: http://localhost:${port}`);
-        const tokens = loadTokens();
-        const count = Object.keys(tokens).length;
-        if (count > 0) {
-            console.log(`💾 ${count} kayıtlı hesap bulundu.`);
-        }
-    });
-}
-
-module.exports = { startServer };
-
-if (require.main === module) {
-    startServer();
-}
-
-// Crash'leri yakala, backend durmasın
-process.on('uncaughtException', (err) => {
-    console.error('⚠️  Yakalanmamış hata (backend çalışmaya devam ediyor):', err.message);
-    currentState.status = 'error';
-    currentState.errorMessage = 'Sunucu hatası: ' + err.message;
-    currentState.loggedIn = false;
-});
-
-process.on('unhandledRejection', (reason) => {
-    console.error('⚠️  İşlenmeyen Promise hatası:', reason?.message || reason);
-});
->>>>>>> 574898003af52a298657ea6ae633aa6996776ea6

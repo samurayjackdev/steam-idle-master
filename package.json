@@ -1,18 +1,18 @@
 {
   "name": "steam",
   "private": true,
-  "version": "0.0.16",
-  "description": "Desktop app for idling Steam games and tracking sessions.",
-  "author": "Nzmprlk",
+  "version": "1.0.0",
+  "description": "Multi-account desktop app for playing/idling Steam games simultaneously with independent QR login.",
+  "author": "samurayjackdev",
   "main": "electron/main.cjs",
   "scripts": {
     "dev": "vite",
     "server": "node server.js",
     "build": "vite build",
     "build:ui": "vite build",
-    "electron:dev": "concurrently -k \"npm run server\" \"npm run dev\" \"wait-on http://localhost:5173 && electron .\"",
+    "electron:dev": "concurrently -k \"npm run server\" \"npm run dev\" \"wait-on http://127.0.0.1:5173 && electron .\"",
     "gen:icon": "node scripts/gen-icon.mjs",
-    "dist:win": "npm run build:ui && node scripts/dist-win.mjs",
+    "dist:win": "npm run gen:icon && npm run build:ui && node scripts/dist-win.mjs",
     "lint": "eslint .",
     "preview": "vite preview"
   },
@@ -55,6 +55,7 @@
     "files": [
       "dist/**",
       "electron/**",
+      "build/icon.png",
       "server.js",
       "steamidlelogo.png",
       "package.json",
@@ -62,19 +63,34 @@
       "node_modules/**"
     ],
     "win": {
-      "icon": "build/icon.png",
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": false,
       "target": [
         "nsis"
       ]
     },
     "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Steam Idler",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico",
+      "installerHeaderIcon": "build/icon.ico",
       "multiLanguageInstaller": true,
       "displayLanguageSelector": true,
       "installerLanguages": [
-        "en_US",
-        "tr_TR"
+        "tr_TR",
+        "en_US"
       ],
       "deleteAppDataOnUninstall": true
     }
+  },
+  "allowScripts": {
+    "electron@37.10.3": true,
+    "esbuild@0.27.3": true,
+    "sharp@0.34.5": true,
+    "electron-winstaller@5.4.0": true
   }
 }
