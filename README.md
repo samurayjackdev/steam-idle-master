@@ -21,7 +21,9 @@
     &nbsp;·&nbsp;
     <a href="#-english"><strong>🇬🇧 English Documentation</strong></a>
     &nbsp;·&nbsp;
-    <a href="#-ekran-görüntüleri--screenshots"><strong>🖼️ Ekran Görüntüleri / Screenshots</strong></a>
+    <a href="#%EF%B8%8F-ekran-görüntüleri"><strong>🖼️ Ekran Görüntüleri</strong></a>
+    &nbsp;·&nbsp;
+    <a href="#%EF%B8%8F-screenshots"><strong>🖼️ Screenshots</strong></a>
   </p>
 </div>
 
@@ -58,14 +60,14 @@ Uygulama varsayılan olarak sade bir **tek hesap** deneyimiyle açılır; ancak 
 
 ---
 
-### 🖼️ Ekran Görüntüleri / Screenshots
+### 🖼️ Ekran Görüntüleri
 
-#### 1. Ana Ekran ve Görsel Oyun Kütüphanesi *(Main Dashboard & Visual Game Library)*
+#### 1. Ana Ekran ve Görsel Oyun Kütüphanesi
 Hesap profili, çevrimiçi durum seçici, canlı **Oynuyor Göster** kontrol çubuğu, sol menüden isteğe bağlı `+ Hesap Ekle` akışı, geniş kütüphane arama çubuğu ve Steam kapak kartları.
 
 <img src="public/Ekran%20g%C3%B6r%C3%BCnt%C3%BCs%C3%BC%202026-12-09%20112748.png" alt="Ana Ekran ve Oyun Kütüphanesi" width="100%" />
 
-#### 2. QR Kod ile Giriş & Şifre ile Giriş *(QR Code Login & Password Login)*
+#### 2. QR Kod ile Giriş & Şifre ile Giriş
 Her yeni hesap slotu için bağımsız çalışan modern giriş stüdyosu — şifresiz QR tarama veya kullanıcı adı / şifre + opsiyonel `Shared Secret`.
 
 <table>
@@ -81,7 +83,7 @@ Her yeni hesap slotu için bağımsız çalışan modern giriş stüdyosu — ş
   </tr>
 </table>
 
-#### 3. Oturum Geçmişi & Ayarlar *(Session History & Settings)*
+#### 3. Oturum Geçmişi & Ayarlar
 Tamamlanan oturumların süre özeti, yerel **Beni Hatırla** token yönetimi, **TR / EN** dil seçimi ve güvenlik bilgilendirmesi.
 
 <table>
@@ -194,12 +196,70 @@ By default, it launches in a clean, focused **single-account** mode. Whenever ne
 
 ---
 
+### 🖼️ Screenshots
+
+#### 1. Main Dashboard & Visual Game Library
+Account profile header, per-account online persona selector, live **Show as Playing** control bar, optional `+ Add Account` flow in the left sidebar, wide instant library search bar, and official Steam cover art cards with playtime badges.
+
+<img src="public/Ekran%20g%C3%B6r%C3%BCnt%C3%BCs%C3%BC%202026-12-09%20112748.png" alt="Steam Idler — Main Dashboard & Visual Game Library" width="100%" />
+
+#### 2. QR Code Sign-In & Password Sign-In
+An independent modern authentication studio for every account slot — scan a passwordless QR code with Steam Mobile or sign in with credentials and an optional `Shared Secret` (TOTP).
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="public/Ekran%20g%C3%B6r%C3%BCnt%C3%BCs%C3%BC%202026-12-09%20112802.png" alt="QR Code Sign-In" width="100%" />
+      <sub><strong>QR Code Sign-In (Default)</strong> — Passwordless Steam Mobile authentication</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="public/Ekran%20g%C3%B6r%C3%BCnt%C3%BCs%C3%BC%202026-12-09%20112815.png" alt="Password & Shared Secret Sign-In" width="100%" />
+      <sub><strong>Password Sign-In</strong> — Steam Guard &amp; optional Shared Secret support</sub>
+    </td>
+  </tr>
+</table>
+
+#### 3. Session History & Settings
+Overview metrics for completed idle sessions (total sessions, elapsed duration, and account filter), local **Remember Me** refresh-token controls, instant **TR / EN** language switcher, and direct-connection security overview.
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="public/Ekran%20g%C3%B6r%C3%BCnt%C3%BCs%C3%BC%202026-12-09%20112827.png" alt="Session History" width="100%" />
+      <sub><strong>Session History</strong> — Total sessions, cumulative idle time, and per-account filtering</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="public/Ekran%20g%C3%B6r%C3%BCnt%C3%BCs%C3%BC%202026-12-09%20112832.png" alt="Settings" width="100%" />
+      <sub><strong>Settings</strong> — Local Remember Me token toggle, language picker, and security summary</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ### Tech Stack
 
-- **Frontend:** React 19, Vite 7, Custom Matte-Carbon & Lime CSS Design System
-- **Backend:** Node.js, Express 5 (bound locally to `127.0.0.1`)
-- **Steam Protocol:** `steam-user`, `steam-session`, `steam-totp`, `qrcode`
-- **Desktop Packaging:** Electron 37 + `electron-builder` (Windows NSIS guided installer)
+| Layer | Technology |
+| :--- | :--- |
+| **Frontend** | React 19, Vite 7, Custom Matte-Carbon & Lime CSS Design System |
+| **Local Backend** | Node.js, Express 5 (bound strictly to `127.0.0.1`) |
+| **Steam Protocol** | `steam-user`, `steam-session`, `steam-totp`, `qrcode` |
+| **Desktop & Packaging** | Electron 37, `electron-builder` (Guided Windows NSIS Installer) |
+| **Icon Generation** | `sharp`, `svg-to-ico` (generated automatically from `steamidlelogo.png`) |
+
+---
+
+### Project Scripts
+
+| Command | Description |
+| :--- | :--- |
+| `npm run server` | Starts the local Steam Express backend (`127.0.0.1:3001`) |
+| `npm run dev` | Starts the Vite frontend dev server (`127.0.0.1:5173`) |
+| `npm run electron:dev` | Runs backend, frontend, and Electron desktop app together |
+| `npm run gen:icon` | Generates `.ico`, `.png`, and favicon from `steamidlelogo.png` |
+| `npm run build` | Builds the production UI bundle (`dist/`) |
+| `npm run dist:win` | Builds the Windows NSIS `.exe` installer |
+| `npm run lint` | Runs ESLint code quality checks |
 
 ---
 
